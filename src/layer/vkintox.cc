@@ -652,9 +652,22 @@ namespace VKIntox
     static struct sigaction previousCrashActions[NSIG] = {};
     static volatile sig_atomic_t previousCrashActionConsumed[NSIG] = {};
 
+    static void writeSignalBytes(const void* data, size_t size)
+    {
+        const char* bytes = static_cast<const char*>(data);
+        while (size > 0)
+        {
+            const ssize_t written = write(2, bytes, size);
+            if (written <= 0)
+                return;
+            bytes += written;
+            size -= static_cast<size_t>(written);
+        }
+    }
+
     static void writeSignalText(const char* text)
     {
-        (void)write(2, text, strlen(text));
+        writeSignalBytes(text, strlen(text));
     }
 
     static void writeSignalHex(uintptr_t value)
@@ -665,7 +678,7 @@ namespace VKIntox
         buffer[1] = 'x';
         for (size_t i = 0; i < sizeof(uintptr_t) * 2; ++i)
             buffer[2 + i] = digits[(value >> ((sizeof(uintptr_t) * 2 - 1 - i) * 4)) & 0xf];
-        (void)write(2, buffer, sizeof(buffer));
+        writeSignalBytes(buffer, sizeof(buffer));
     }
 
     static void crashSignalHandler(int sig, siginfo_t* info, void* context)
@@ -713,7 +726,7 @@ namespace VKIntox
         void* frames[32];
         int count = backtrace(frames, 32);
         backtrace_symbols_fd(frames, count, 2);
-        (void)write(2, "\n", 1);
+        writeSignalBytes("\n", 1);
         // Restore default handler and re-raise so the process dies cleanly
         // (and produces a core dump if the user has cores enabled).
         struct sigaction sa = {};
