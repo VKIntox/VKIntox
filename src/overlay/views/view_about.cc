@@ -88,7 +88,7 @@ namespace VKIntox
         const float wrapWidth = ImFloor(ImMax(200.0f, ImGui::GetContentRegionAvail().x) / 8.0f) * 8.0f;
         const float disclaimerHeight = ImGui::CalcTextSize(disclaimer, nullptr, false, wrapWidth).y;
         const float spacing = ImGui::GetStyle().ItemSpacing.y;
-        const float footerHeight = disclaimerHeight + ImGui::GetTextLineHeight() * 2.5f + spacing * 6.0f + 8.0f;
+        const float footerHeight = disclaimerHeight + spacing + ImGui::GetTextLineHeight() + 8.0f;
 
         ImGui::BeginChild("about_content", ImVec2(0, -footerHeight));
         ImGui::M3CardBegin("about_identity");
