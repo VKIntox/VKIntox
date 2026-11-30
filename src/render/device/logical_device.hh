@@ -70,11 +70,16 @@ namespace VKIntox
             DepthState depthState;
             DepthSnapshotTarget snapshotTarget;
             uint32_t  drawCount = 0;
-            // The depth attachment's finalLayout from the render pass description.
-            // This is the EXACT layout the depth image will be in after the render
-            // pass ends — ground truth, no guessing. For dynamic rendering, this
-            // comes from VkRenderingAttachmentInfo::imageLayout.
             VkImageLayout depthFinalLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkRect2D renderArea = {};
+        };
+
+        struct CommandBufferDrawState
+        {
+            bool viewportValid = false;
+            VkViewport viewport = {};
+            bool scissorValid = false;
+            VkRect2D scissor = {};
         };
 
         struct DepthCandidateTrackingState
@@ -136,6 +141,7 @@ namespace VKIntox
         std::unordered_map<VkImageView, VkImage> fakeImageViewImage;
         std::vector<std::pair<VkImage, VkDeviceMemory>> pendingFakeImageDestroy;
         std::unordered_map<VkCommandBuffer, DepthScopeTrackingState> commandBufferDepthStates;
+        std::unordered_map<VkCommandBuffer, CommandBufferDrawState> commandBufferDrawStates;
         std::unordered_map<VkCommandBuffer, DepthScopeTrackingState> pendingTransferLinkedDepthScopes;
         std::unordered_map<VkCommandBuffer, uint32_t> commandBufferRecordedDrawCounts;
         DepthCandidateTrackingState  bestDepthCandidate;

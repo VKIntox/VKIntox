@@ -4958,7 +4958,8 @@ namespace VKIntox
                                        commandBuffer,
                                        selectDepthStateFromRenderPassBegin(logicalDevice, pRenderPassBegin),
                                        snapshotTarget,
-                                       rpDepthFinalLayout);
+                                       rpDepthFinalLayout,
+                                       pRenderPassBegin->renderArea);
                 PassLog::begin(commandBuffer, pRenderPassBegin->renderPass, pRenderPassBegin->framebuffer,
                                pRenderPassBegin->renderArea, snapshotTarget);
                 Hud::beginRenderPass(logicalDevice, commandBuffer, pRenderPassBegin);
@@ -4996,7 +4997,8 @@ namespace VKIntox
                                        commandBuffer,
                                        selectDepthStateFromRenderPassBegin(logicalDevice, pRenderPassBegin),
                                        snapshotTarget,
-                                       rpDepthFinalLayout);
+                                       rpDepthFinalLayout,
+                                       pRenderPassBegin->renderArea);
                 PassLog::begin(commandBuffer, pRenderPassBegin->renderPass, pRenderPassBegin->framebuffer,
                                pRenderPassBegin->renderArea, snapshotTarget);
                 Hud::beginRenderPass(logicalDevice, commandBuffer, pRenderPassBegin);
@@ -5034,7 +5036,8 @@ namespace VKIntox
                                        commandBuffer,
                                        selectDepthStateFromRenderPassBegin(logicalDevice, pRenderPassBegin),
                                        snapshotTarget,
-                                       rpDepthFinalLayout);
+                                       rpDepthFinalLayout,
+                                       pRenderPassBegin->renderArea);
                 PassLog::begin(commandBuffer, pRenderPassBegin->renderPass, pRenderPassBegin->framebuffer,
                                pRenderPassBegin->renderArea, snapshotTarget);
                 Hud::beginRenderPass(logicalDevice, commandBuffer, pRenderPassBegin);
@@ -5058,7 +5061,8 @@ namespace VKIntox
                                commandBuffer,
                                selectDepthStateFromRenderingInfo(logicalDevice, pRenderingInfo),
                                snapshotTarget,
-                               depthFinalLayout);
+                               depthFinalLayout,
+                               pRenderingInfo ? pRenderingInfo->renderArea : VkRect2D{});
         PassLog::beginDynamic(commandBuffer, pRenderingInfo, snapshotTarget);
         Hud::beginRendering(logicalDevice, commandBuffer, pRenderingInfo);
     }
@@ -5900,6 +5904,72 @@ namespace VKIntox
         }
     }
 
+    VKAPI_ATTR void VKAPI_CALL VKIntox_CmdSetViewport(VkCommandBuffer commandBuffer,
+                                                      uint32_t firstViewport,
+                                                      uint32_t viewportCount,
+                                                      const VkViewport* pViewports)
+    {
+        if (!VKIntox::depthCaptureActive())
+        {
+            if (std::shared_ptr<LogicalDevice> logicalDevice = lookupLogicalDeviceFast(GetKey(commandBuffer)))
+                logicalDevice->vkd.CmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports);
+            return;
+        }
+
+        LogicalDevice* logicalDevice = nullptr;
+        {
+            scoped_lock l(globalLock);
+            auto devIt = deviceMap.find(GetKey(commandBuffer));
+            if (devIt != deviceMap.end())
+            {
+                logicalDevice = devIt->second.get();
+                if (firstViewport == 0 && viewportCount > 0 && pViewports)
+                {
+                    auto& drawState = logicalDevice->commandBufferDrawStates[commandBuffer];
+                    drawState.viewport = pViewports[0];
+                    drawState.viewportValid = true;
+                }
+                updateTrackedDepthArea(logicalDevice, commandBuffer);
+            }
+        }
+
+        if (logicalDevice)
+            logicalDevice->vkd.CmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports);
+    }
+
+    VKAPI_ATTR void VKAPI_CALL VKIntox_CmdSetScissor(VkCommandBuffer commandBuffer,
+                                                     uint32_t firstScissor,
+                                                     uint32_t scissorCount,
+                                                     const VkRect2D* pScissors)
+    {
+        if (!VKIntox::depthCaptureActive())
+        {
+            if (std::shared_ptr<LogicalDevice> logicalDevice = lookupLogicalDeviceFast(GetKey(commandBuffer)))
+                logicalDevice->vkd.CmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+            return;
+        }
+
+        LogicalDevice* logicalDevice = nullptr;
+        {
+            scoped_lock l(globalLock);
+            auto devIt = deviceMap.find(GetKey(commandBuffer));
+            if (devIt != deviceMap.end())
+            {
+                logicalDevice = devIt->second.get();
+                if (firstScissor == 0 && scissorCount > 0 && pScissors)
+                {
+                    auto& drawState = logicalDevice->commandBufferDrawStates[commandBuffer];
+                    drawState.scissor = pScissors[0];
+                    drawState.scissorValid = true;
+                }
+                updateTrackedDepthArea(logicalDevice, commandBuffer);
+            }
+        }
+
+        if (logicalDevice)
+            logicalDevice->vkd.CmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+    }
+
     VKAPI_ATTR VkResult VKAPI_CALL VKIntox_BeginCommandBuffer(VkCommandBuffer commandBuffer,
                                                               const VkCommandBufferBeginInfo* pBeginInfo)
     {
@@ -5929,6 +5999,7 @@ namespace VKIntox
         LogicalDevice* logicalDevice = devIt->second.get();
         logicalDevice->commandBufferRecordedDrawCounts[commandBuffer] = 0;
         logicalDevice->commandBufferDepthStates.erase(commandBuffer);
+        logicalDevice->commandBufferDrawStates.erase(commandBuffer);
         logicalDevice->pendingTransferLinkedDepthScopes.erase(commandBuffer);
         PassLog::commandBufferBegan(commandBuffer);
         Hud::commandBufferBegan(commandBuffer);
@@ -5954,6 +6025,7 @@ namespace VKIntox
             {
                 logicalDevice->commandBufferRecordedDrawCounts.erase(pCommandBuffers[i]);
                 logicalDevice->commandBufferDepthStates.erase(pCommandBuffers[i]);
+                logicalDevice->commandBufferDrawStates.erase(pCommandBuffers[i]);
                 logicalDevice->pendingTransferLinkedDepthScopes.erase(pCommandBuffers[i]);
                 PassLog::commandBufferFreed(pCommandBuffers[i]);
                 Hud::commandBufferFreed(pCommandBuffers[i]);
@@ -6280,6 +6352,8 @@ extern "C"
     GETPROCADDR(CmdDrawIndirectCountKHR); \
     GETPROCADDR(CmdDrawIndexedIndirectCount); \
     GETPROCADDR(CmdDrawIndexedIndirectCountKHR); \
+    GETPROCADDR(CmdSetViewport); \
+    GETPROCADDR(CmdSetScissor); \
 
     VK_SHADE_EXPORT PFN_vkVoidFunction VKAPI_CALL VKIntox_GetDeviceProcAddr(VkDevice device, const char* pName)
     {

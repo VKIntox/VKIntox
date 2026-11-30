@@ -120,9 +120,10 @@ namespace VKIntox
         return trackedView != VK_NULL_HANDLE ? trackedView : depthState.imageView;
     }
 
-    // must match DepthParams in the resolve shader: five int32, glsl bool is
-    // 4 bytes not c++ bool's 1 (static_assert below catches drift).
-    static void pushDepthTransformConstants(LogicalDevice* logicalDevice, LogicalSwapchain* logicalSwapchain, VkCommandBuffer commandBuffer)
+    static void pushDepthTransformConstants(LogicalDevice* logicalDevice,
+                                            LogicalSwapchain* logicalSwapchain,
+                                            VkCommandBuffer commandBuffer,
+                                            const DepthState& depthState)
     {
         if (logicalSwapchain->depthResolvePipelineLayout == VK_NULL_HANDLE)
             return;
@@ -134,9 +135,14 @@ namespace VKIntox
             int32_t normalize;
             int32_t flipDepth;
             int32_t flopDepth;
+            float padding[3];
+            float sourceX;
+            float sourceY;
+            float sourceWidth;
+            float sourceHeight;
         };
-        static_assert(sizeof(DepthPushConstants) == sizeof(int32_t) * 5,
-                      "DepthPushConstants size must be 20 bytes to match GLSL");
+        static_assert(sizeof(DepthPushConstants) == sizeof(int32_t) * 12,
+                      "DepthPushConstants size must be 48 bytes to match GLSL");
 
         DepthPushConstants pushData = {};
         pushData.depthMode = static_cast<int32_t>(settingsManager.getDepthSourceChannel());
@@ -144,6 +150,14 @@ namespace VKIntox
         pushData.normalize = 1;
         pushData.flipDepth = settingsManager.getDepthFlip() ? 1 : 0;
         pushData.flopDepth = settingsManager.getDepthFlop() ? 1 : 0;
+        const VkRect2D area = depthEffectiveArea(depthState);
+        if (depthState.extent.width != 0 && depthState.extent.height != 0)
+        {
+            pushData.sourceX = static_cast<float>(area.offset.x) / static_cast<float>(depthState.extent.width);
+            pushData.sourceY = static_cast<float>(area.offset.y) / static_cast<float>(depthState.extent.height);
+            pushData.sourceWidth = static_cast<float>(area.extent.width) / static_cast<float>(depthState.extent.width);
+            pushData.sourceHeight = static_cast<float>(area.extent.height) / static_cast<float>(depthState.extent.height);
+        }
 
         logicalDevice->vkd.CmdPushConstants(commandBuffer,
                                             logicalSwapchain->depthResolvePipelineLayout,
@@ -294,7 +308,7 @@ namespace VKIntox
                                                   nullptr);
         logicalDevice->vkd.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, logicalSwapchain->depthResolvePipeline);
         
-        pushDepthTransformConstants(logicalDevice, logicalSwapchain, commandBuffer);
+        pushDepthTransformConstants(logicalDevice, logicalSwapchain, commandBuffer, depthState);
         
         logicalDevice->vkd.CmdDraw(commandBuffer, 3, 1, 0, 0);
         logicalDevice->vkd.CmdEndRenderPass(commandBuffer);
@@ -555,7 +569,7 @@ namespace VKIntox
                                                   0,
                                                   nullptr);
         logicalDevice->vkd.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, logicalSwapchain->depthResolvePipeline);
-        pushDepthTransformConstants(logicalDevice, logicalSwapchain, commandBuffer);
+        pushDepthTransformConstants(logicalDevice, logicalSwapchain, commandBuffer, depthState);
         logicalDevice->vkd.CmdDraw(commandBuffer, 3, 1, 0, 0);
         logicalDevice->vkd.CmdEndRenderPass(commandBuffer);
 

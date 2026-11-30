@@ -355,6 +355,11 @@ depth_copy_state_tests = executable('vkintox-depth-copy-state-tests',
     include_directories : [source_inc])
 test('depth copy state', depth_copy_state_tests)
 
+depth_area_tests = executable('vkintox-depth-area-tests',
+    'tests/depth_area_test.cc',
+    include_directories : [source_inc])
+test('depth area', depth_area_tests)
+
 # The compile cache is what stops a chain reload from re-parsing every ReShade
 # effect. Its keying and bound are the contract, and a missing lock would only
 # show as a rare corrupt module under load, so it is hammered directly.
