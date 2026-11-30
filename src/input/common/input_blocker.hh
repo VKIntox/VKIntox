@@ -30,6 +30,14 @@ namespace VKIntox
     // with the game.
     void setInputInteractive(bool interactive);
 
+    // ReShade's overlay_open/overlay_active sources. open tracks the visible
+    // shell, active also includes its open/close animation.
+    void setOverlayOpen(bool open);
+    void setOverlayActive(bool active);
+    bool isOverlayOpen();
+    bool isOverlayActive();
+    bool isOverlayHovered();
+
     // The overlay is consuming keys right now (a text field is active or a popup
     // is open). Kept as the narrower focus signal; the grab follows
     // setInputInteractive.

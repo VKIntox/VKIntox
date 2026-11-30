@@ -243,7 +243,7 @@ vkintox_lib = shared_library('vkintox',
     install : true,
     install_dir : lib_dir)
 
-executable('vkintox-shader-check',
+shader_check = executable('vkintox-shader-check',
     '../tools/shader_check.cc',
     'effects/compiler/reshade_parser.cc',
     'vendor/reshade/effect_codegen_spirv.cc',
@@ -261,6 +261,10 @@ executable('vkintox-shader-check',
     include_directories : [VKIntox_include_path, source_inc, include_directories('vendor'), include_directories('vendor/reshade')],
     dependencies : [reshade_dep],
     install : true)
+test('reshade uniform source compile', shader_check,
+     args: [files('tests/reshade_uniforms.fx')])
+test('reshade feature source compile', shader_check,
+     args: [files('tests/reshade_features.fx')])
 
 config_serializer_tests = executable('vkintox-config-serializer-tests',
     'tests/config_serializer_test.cc',
@@ -331,6 +335,15 @@ key_uniform_tests = executable('vkintox-key-uniform-tests',
     dependencies : [x11_dep, xtst_dep, libdl_dep],
     include_directories : [source_inc])
 test('key uniform', key_uniform_tests, args: [vkintox_lib.full_path()])
+
+# Special-uniform parity: fake mouse/overlay sources, deterministic bytes.
+reshade_uniform_tests = executable('vkintox-reshade-uniform-tests',
+    'tests/reshade_uniform_test.cc',
+    'effects/compiler/reshade_uniforms.cc',
+    'util/logger.cc',
+    dependencies : [dependency('threads')],
+    include_directories : [source_inc])
+test('reshade uniforms', reshade_uniform_tests)
 
 # DepthCopyState serializes the CmdEndRenderPass* -> QueueSubmit handoff and the
 # copy ring against DestroyDevice. A missing lock only shows as an intermittent

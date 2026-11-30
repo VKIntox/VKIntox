@@ -9,6 +9,7 @@
 #include <set>
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <unordered_map>
 
 #include "render/resources/image_view.hh"
@@ -60,6 +61,56 @@ namespace VKIntox
                    diagnostics.find(": error ") != std::string::npos ||
                    diagnostics.find("error X") != std::string::npos ||
                    diagnostics.find("preprocessor error:") != std::string::npos;
+        }
+
+        // ReShade's effect ABI reports the back-buffer format as a
+        // reshadefx::texture_format value, not a Vulkan format.
+        uint32_t reshadeColorFormat(VkFormat format)
+        {
+            switch (format)
+            {
+                case VK_FORMAT_R8_UNORM: return static_cast<uint32_t>(reshadefx::texture_format::r8);
+                case VK_FORMAT_R16_UNORM: return static_cast<uint32_t>(reshadefx::texture_format::r16);
+                case VK_FORMAT_R16_SFLOAT: return static_cast<uint32_t>(reshadefx::texture_format::r16f);
+                case VK_FORMAT_R32_SFLOAT: return static_cast<uint32_t>(reshadefx::texture_format::r32f);
+                case VK_FORMAT_R32_SINT: return static_cast<uint32_t>(reshadefx::texture_format::r32i);
+                case VK_FORMAT_R8G8_UNORM: return static_cast<uint32_t>(reshadefx::texture_format::rg8);
+                case VK_FORMAT_R16G16_UNORM: return static_cast<uint32_t>(reshadefx::texture_format::rg16);
+                case VK_FORMAT_R16G16_SFLOAT: return static_cast<uint32_t>(reshadefx::texture_format::rg16f);
+                case VK_FORMAT_R32G32_SFLOAT: return static_cast<uint32_t>(reshadefx::texture_format::rg32f);
+                case VK_FORMAT_R8G8B8A8_UNORM:
+                case VK_FORMAT_R8G8B8A8_SRGB:
+                case VK_FORMAT_B8G8R8A8_UNORM:
+                case VK_FORMAT_B8G8R8A8_SRGB: return static_cast<uint32_t>(reshadefx::texture_format::rgba8);
+                case VK_FORMAT_R16G16B16A16_UNORM: return static_cast<uint32_t>(reshadefx::texture_format::rgba16);
+                case VK_FORMAT_R16G16B16A16_SFLOAT: return static_cast<uint32_t>(reshadefx::texture_format::rgba16f);
+                case VK_FORMAT_R32G32B32A32_SFLOAT: return static_cast<uint32_t>(reshadefx::texture_format::rgba32f);
+                case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+                case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return static_cast<uint32_t>(reshadefx::texture_format::rgb10a2);
+                case VK_FORMAT_R32_UINT: return static_cast<uint32_t>(reshadefx::texture_format::r32u);
+                default: return static_cast<uint32_t>(reshadefx::texture_format::unknown);
+            }
+        }
+
+        // Values match reshade_api_format.hpp's color_space enum.
+        uint32_t reshadeColorSpace(VkColorSpaceKHR colorSpace)
+        {
+            switch (colorSpace)
+            {
+                case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: return 1;
+                case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT: return 2;
+                case VK_COLOR_SPACE_HDR10_ST2084_EXT: return 3;
+                case VK_COLOR_SPACE_HDR10_HLG_EXT: return 4;
+                default: return 0;
+            }
+        }
+
+        uint32_t applicationHash()
+        {
+            std::error_code ec;
+            const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+            const std::string stem = ec ? std::string{} : exe.stem().string();
+            return static_cast<uint32_t>(std::hash<std::string>{}(stem));
         }
 
         struct RuntimeCodegenPolicy
@@ -459,19 +510,21 @@ namespace VKIntox
             texture.height = scaledExtent(texture.height);
         }
 
-        if (module.techniques.empty())
-            return;
-        for (auto& pass : module.techniques[0].passes)
+        for (auto& technique : module.techniques)
         {
-            if (pass.viewport_width)
-                pass.viewport_width = scaledExtent(pass.viewport_width);
-            if (pass.viewport_height)
-                pass.viewport_height = scaledExtent(pass.viewport_height);
+            for (auto& pass : technique.passes)
+            {
+                if (pass.viewport_width)
+                    pass.viewport_width = scaledExtent(pass.viewport_width);
+                if (pass.viewport_height)
+                    pass.viewport_height = scaledExtent(pass.viewport_height);
+            }
         }
     }
 
     ReshadeEffect::ReshadeEffect(LogicalDevice*       logicalDevice,
                                  VkFormat             format,
+                                 VkColorSpaceKHR      colorSpace,
                                  VkExtent2D           imageExtent,
                                  std::vector<VkImage> inputImages,
                                  std::vector<VkImage> outputImages,
@@ -495,6 +548,7 @@ namespace VKIntox
         this->bakedUniformCodegen    = bakedUniformCodegen;
         inputOutputFormatUNORM = convertToUNORM(format);
         inputOutputFormatSRGB  = convertToSRGB(format);
+        inputOutputColorSpace  = colorSpace;
 
         inputImageViewsSRGB  = createImageViews(logicalDevice, inputOutputFormatSRGB, inputImages);
         inputImageViewsUNORM = createImageViews(logicalDevice, inputOutputFormatUNORM, inputImages);
@@ -534,9 +588,11 @@ namespace VKIntox
             }
         }
 
-        usesStencil = !module.techniques.empty()
-            && std::any_of(module.techniques[0].passes.begin(), module.techniques[0].passes.end(),
-                           [](const auto& pass) { return pass.stencil_enable; });
+        usesStencil = std::any_of(module.techniques.begin(), module.techniques.end(),
+                                  [](const auto& technique) {
+                                      return std::any_of(technique.passes.begin(), technique.passes.end(),
+                                                         [](const auto& pass) { return pass.stencil_enable; });
+                                  });
 
         textureMemory.push_back(VK_NULL_HANDLE);
         if (usesStencil)
@@ -913,12 +969,13 @@ namespace VKIntox
 
         Logger::debug("created Pipeline layout");
 
-        // count the back buffer writes
-        for (const auto& pass : module.techniques[0].passes)
+        // count the back buffer writes across every technique
+        for (const auto& technique : module.techniques)
         {
-            if (pass.cs_entry_point.empty() && pass.render_target_names[0].empty())
+            for (const auto& pass : technique.passes)
             {
-                outputWrites++;
+                if (pass.cs_entry_point.empty() && pass.render_target_names[0].empty())
+                    outputWrites++;
             }
         }
 
@@ -1089,8 +1146,11 @@ namespace VKIntox
             return std::make_pair(std::move(specMapEntrys), std::move(specData));
         };
 
-        for (bool outputToBackBuffer = outputWrites % 2 == 0; auto& pass : module.techniques[0].passes)
+        bool outputToBackBuffer = outputWrites % 2 == 0;
+        for (auto& technique : module.techniques)
         {
+            for (auto& pass : technique.passes)
+            {
             const bool isComputePass = !pass.cs_entry_point.empty();
             if (!isComputePass && (pass.vs_entry_point.empty() || pass.ps_entry_point.empty()))
             {
@@ -1472,7 +1532,8 @@ namespace VKIntox
 
             Logger::debug("vertex   entry: " + pass.vs_entry_point);
             Logger::debug("fragment entry: " + pass.ps_entry_point);
-            passRuntimes.push_back(std::move(runtime));
+                passRuntimes.push_back(std::move(runtime));
+            }
         }
 
         needsSeedCopy = outputWrites == 0;
@@ -2271,17 +2332,38 @@ namespace VKIntox
     void ReshadeEffect::createReshadeModule()
     {
         reshadefx::preprocessor preprocessor;
-        preprocessor.add_macro_definition("__RESHADE__", std::to_string(INT_MAX));
-        preprocessor.add_macro_definition("__RESHADE_PERFORMANCE_MODE__", "1");
+        // Compatibility target for effect feature branches. 60000 is ReShade
+        // 6.0; VKIntox intentionally does not advertise a newer effect ABI.
+        preprocessor.add_macro_definition("__RESHADE__", "60000");
+        preprocessor.add_macro_definition("__RESHADE_PERFORMANCE_MODE__", "0");
         preprocessor.add_macro_definition("__RENDERER__", "0x20000");
-        // TODO add more macros
+
+        VkPhysicalDeviceProperties deviceProperties = {};
+        if (logicalDevice)
+            logicalDevice->vki.GetPhysicalDeviceProperties(logicalDevice->physicalDevice, &deviceProperties);
+        preprocessor.add_macro_definition("__VENDOR__", std::to_string(deviceProperties.vendorID));
+        preprocessor.add_macro_definition("__DEVICE__", std::to_string(deviceProperties.deviceID));
+        preprocessor.add_macro_definition("__APPLICATION__", std::to_string(applicationHash()));
 
         preprocessor.add_macro_definition("BUFFER_WIDTH", std::to_string(imageExtent.width));
         preprocessor.add_macro_definition("BUFFER_HEIGHT", std::to_string(imageExtent.height));
         preprocessor.add_macro_definition("BUFFER_RCP_WIDTH", "(1.0 / BUFFER_WIDTH)");
         preprocessor.add_macro_definition("BUFFER_RCP_HEIGHT", "(1.0 / BUFFER_HEIGHT)");
-        preprocessor.add_macro_definition("BUFFER_COLOR_DEPTH", (inputOutputFormatUNORM == VK_FORMAT_A2R10G10B10_UNORM_PACK32) ? "10" : "8");
-        preprocessor.add_macro_definition("BUFFER_COLOR_BIT_DEPTH", "BUFFER_COLOR_DEPTH");
+        const uint32_t colorSpaceMacro = reshadeColorSpace(inputOutputColorSpace);
+        const uint32_t colorFormatMacro = reshadeColorFormat(inputOutputFormatUNORM);
+        const uint32_t colorDepthMacro = (inputOutputFormatUNORM == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+                                          inputOutputFormatUNORM == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? 10 : 8;
+        preprocessor.add_macro_definition("BUFFER_COLOR_SPACE", std::to_string(colorSpaceMacro));
+        preprocessor.add_macro_definition("BUFFER_COLOR_FORMAT", std::to_string(colorFormatMacro));
+        preprocessor.add_macro_definition("BUFFER_COLOR_DEPTH", std::to_string(colorDepthMacro));
+        preprocessor.add_macro_definition("BUFFER_COLOR_BIT_DEPTH", std::to_string(colorDepthMacro));
+
+        Logger::debug("reshade ABI macros: renderer=0x20000 vendor=" + std::to_string(deviceProperties.vendorID) +
+                      " device=" + std::to_string(deviceProperties.deviceID) +
+                      " application=" + std::to_string(applicationHash()) +
+                      " color_space=" + std::to_string(colorSpaceMacro) +
+                      " color_format=" + std::to_string(colorFormatMacro) +
+                      " color_depth=" + std::to_string(colorDepthMacro));
         
         // Pass the static source encoding to ReShade so effects interpret the
         // resolved depth correctly. The user's invert/flip/flop transforms are
@@ -2291,84 +2373,16 @@ namespace VKIntox
         const int depthMode = settingsManager.getDepthSourceChannel();
         addReshadeDepthMacros(preprocessor, depthMode);
 
-        // Keep runtime compilation behavior aligned with reshade_parser compatibility shims.
+        // Keep runtime compilation behavior aligned with reshade_parser
+        // compatibility shims. The native intrinsics handle the rest.
         preprocessor.append_string(
-            "#define tex2DgatherR(s, coords) tex2Dgather(s, coords, 0)\n"
-            "#define tex2DgatherG(s, coords) tex2Dgather(s, coords, 1)\n"
-            "#define tex2DgatherB(s, coords) tex2Dgather(s, coords, 2)\n"
-            "#define tex2DgatherA(s, coords) tex2Dgather(s, coords, 3)\n"
             "#define storage1D storage\n"
-            "#define f32tof16 _vkintox_f32tof16\n"
-            "#define f16tof32 _vkintox_f16tof32\n"
-            "uint _vkintox_f32tof16(float v) {\n"
-            "  uint x = asuint(v);\n"
-            "  uint sign = (x >> 16) & 0x8000u;\n"
-            "  uint exp = (x >> 23) & 0xFFu;\n"
-            "  uint mant = x & 0x7FFFFFu;\n"
-            "  if (exp == 0xFFu) {\n"
-            "    if (mant == 0u) return sign | 0x7C00u;\n"
-            "    uint nanMant = mant >> 13;\n"
-            "    if (nanMant == 0u) nanMant = 1u;\n"
-            "    return sign | 0x7C00u | (nanMant & 0x03FFu);\n"
-            "  }\n"
-            "  int newExp = int(exp) - 127 + 15;\n"
-            "  if (newExp >= 31) return sign | 0x7C00u;\n"
-            "  if (newExp <= 0) {\n"
-            "    if (newExp < -10) return sign;\n"
-            "    mant |= 0x800000u;\n"
-            "    uint shift = uint(14 - newExp);\n"
-            "    uint halfMant = mant >> shift;\n"
-            "    uint roundMask = (1u << shift) - 1u;\n"
-            "    uint roundBits = mant & roundMask;\n"
-            "    uint halfway = 1u << (shift - 1u);\n"
-            "    if (roundBits > halfway || (roundBits == halfway && (halfMant & 1u) != 0u))\n"
-            "      halfMant += 1u;\n"
-            "    return sign | (halfMant & 0x03FFu);\n"
-            "  }\n"
-            "  uint halfExp = uint(newExp) << 10;\n"
-            "  uint halfMant = mant >> 13;\n"
-            "  uint roundBits = mant & 0x1FFFu;\n"
-            "  if (roundBits > 0x1000u || (roundBits == 0x1000u && (halfMant & 1u) != 0u)) {\n"
-            "    halfMant += 1u;\n"
-            "    if (halfMant == 0x0400u) {\n"
-            "      halfMant = 0u;\n"
-            "      halfExp += 0x0400u;\n"
-            "      if (halfExp >= 0x7C00u) halfExp = 0x7C00u;\n"
-            "    }\n"
-            "  }\n"
-            "  return sign | halfExp | (halfMant & 0x03FFu);\n"
-            "}\n"
-            "uint2 _vkintox_f32tof16(float2 v) { return uint2(_vkintox_f32tof16(v.x), _vkintox_f32tof16(v.y)); }\n"
-            "uint3 _vkintox_f32tof16(float3 v) { return uint3(_vkintox_f32tof16(v.x), _vkintox_f32tof16(v.y), _vkintox_f32tof16(v.z)); }\n"
-            "uint4 _vkintox_f32tof16(float4 v) { return uint4(_vkintox_f32tof16(v.x), _vkintox_f32tof16(v.y), _vkintox_f32tof16(v.z), _vkintox_f32tof16(v.w)); }\n"
-            "float _vkintox_f16tof32(uint h) {\n"
-            "  uint sign = (h & 0x8000u) << 16;\n"
-            "  uint exp = (h >> 10) & 0x1Fu;\n"
-            "  uint mant = h & 0x03FFu;\n"
-            "  if (exp == 0u) {\n"
-            "    if (mant == 0u) return asfloat(sign);\n"
-            "    int shift = 0;\n"
-            "    while ((mant & 0x0400u) == 0u) { mant <<= 1; shift++; }\n"
-            "    mant &= 0x03FFu;\n"
-            "    uint fullExp = uint(127 - 15 - shift);\n"
-            "    return asfloat(sign | (fullExp << 23) | (mant << 13));\n"
-            "  }\n"
-            "  if (exp == 0x1Fu) return asfloat(sign | 0x7F800000u | (mant << 13));\n"
-            "  return asfloat(sign | ((exp + 112u) << 23) | (mant << 13));\n"
-            "}\n"
-            "float2 _vkintox_f16tof32(uint2 h) { return float2(_vkintox_f16tof32(h.x), _vkintox_f16tof32(h.y)); }\n"
-            "float3 _vkintox_f16tof32(uint3 h) { return float3(_vkintox_f16tof32(h.x), _vkintox_f16tof32(h.y), _vkintox_f16tof32(h.z)); }\n"
-            "float4 _vkintox_f16tof32(uint4 h) { return float4(_vkintox_f16tof32(h.x), _vkintox_f16tof32(h.y), _vkintox_f16tof32(h.z), _vkintox_f16tof32(h.w)); }\n"
             "#define float2x3 matrix<float, 2, 3>\n"
             "#define float2x4 matrix<float, 2, 4>\n"
             "#define float3x2 matrix<float, 3, 2>\n"
             "#define float3x4 matrix<float, 3, 4>\n"
             "#define float4x2 matrix<float, 4, 2>\n"
-            "#define float4x3 matrix<float, 4, 3>\n"
-            "#define ddx_fine(x) ddx(x)\n"
-            "#define ddy_fine(x) ddy(x)\n"
-            "#define ddx_coarse(x) ddx(x)\n"
-            "#define ddy_coarse(x) ddy(x)\n");
+            "#define float4x3 matrix<float, 4, 3>\n");
 
         // Add custom preprocessor definitions (user-configurable macros)
         for (const auto& def : customPreprocessorDefs)
@@ -2486,8 +2500,15 @@ namespace VKIntox
         }
         else if (module.techniques.size() > 1)
         {
-            Logger::warn("shader declares " + std::to_string(module.techniques.size()) +
-                         " techniques; only '" + module.techniques[0].name + "' runs: " + effectName);
+            std::string names;
+            for (const auto& technique : module.techniques)
+            {
+                if (!names.empty())
+                    names += ", ";
+                names += technique.name;
+            }
+            Logger::info("shader runs " + std::to_string(module.techniques.size()) +
+                         " techniques (" + names + "): " + effectName);
         }
 
         if (module.spirv.empty())

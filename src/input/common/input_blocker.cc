@@ -20,6 +20,9 @@ namespace VKIntox
     // a text field or popup is consuming keys right now
     static std::atomic<bool> wantsKeyboard{false};
 
+    static std::atomic<bool> overlayOpen{false};
+    static std::atomic<bool> overlayActive{false};
+
     static std::mutex rectMutex;
     static std::vector<InputRect> inputRects;
 
@@ -45,13 +48,16 @@ namespace VKIntox
         return false;
     }
 
-    static bool pointerOverOverlay()
+    static bool pointerInsideOverlay()
     {
-        if (!blocked.load(std::memory_order_acquire))
-            return false;
         if (isWayland() && waylandHoverSeen.load(std::memory_order_acquire))
             return waylandHover.load(std::memory_order_acquire);
         return pointInRects(pointerX.load(std::memory_order_acquire), pointerY.load(std::memory_order_acquire));
+    }
+
+    static bool pointerOverOverlay()
+    {
+        return blocked.load(std::memory_order_acquire) && pointerInsideOverlay();
     }
 
     static bool overlayConsumingKeys()
@@ -141,6 +147,31 @@ namespace VKIntox
     {
         interactive.store(value, std::memory_order_release);
         applyBlocking();
+    }
+
+    void setOverlayOpen(bool open)
+    {
+        overlayOpen.store(open, std::memory_order_release);
+    }
+
+    void setOverlayActive(bool active)
+    {
+        overlayActive.store(active, std::memory_order_release);
+    }
+
+    bool isOverlayOpen()
+    {
+        return overlayOpen.load(std::memory_order_acquire);
+    }
+
+    bool isOverlayActive()
+    {
+        return overlayActive.load(std::memory_order_acquire);
+    }
+
+    bool isOverlayHovered()
+    {
+        return isOverlayActive() && pointerInsideOverlay();
     }
 
     void setOverlayWantsKeyboard(bool value)

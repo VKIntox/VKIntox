@@ -9,7 +9,9 @@
 #include <algorithm>
 
 #include "util/logger.hh"
+#include "input/common/input_blocker.hh"
 #include "input/common/keyboard_input.hh"
+#include "input/common/mouse_input.hh"
 
 namespace VKIntox
 {
@@ -32,6 +34,66 @@ namespace VKIntox
             Logger::debug("size: " + std::to_string(uniform.size));
             Logger::debug("offset: " + std::to_string(uniform.offset));
         }
+    }
+
+    void ReshadeUniform::initUniform(const reshadefx::uniform_info& uniformInfo)
+    {
+        offset = uniformInfo.offset;
+        size = uniformInfo.size;
+        type = uniformInfo.type;
+        components = std::max<uint32_t>(type.components(), 1u);
+    }
+
+    void ReshadeUniform::writeValues(void* mappedBuffer, const double* values, uint32_t count) const
+    {
+        if (!mappedBuffer || !values || offset == 0xFFFFFFFFu)
+            return;
+
+        // A scalar source that targets a vector fills every component, matching
+        // ReShade's set_uniform_value() behaviour. A multi-component source
+        // writes exactly the components it provides.
+        if (count == 1)
+            count = components;
+        const uint32_t written = std::min<uint32_t>(count, std::min<uint32_t>(components, 16u));
+        uint8_t* dst = static_cast<uint8_t*>(mappedBuffer) + offset;
+        for (uint32_t i = 0; i < written; ++i)
+        {
+            switch (type.base)
+            {
+                case reshadefx::type::t_float:
+                {
+                    const float value = static_cast<float>(values[i]);
+                    std::memcpy(dst + i * sizeof(float), &value, sizeof(float));
+                    break;
+                }
+                case reshadefx::type::t_int:
+                {
+                    const int32_t value = static_cast<int32_t>(values[i]);
+                    std::memcpy(dst + i * sizeof(int32_t), &value, sizeof(int32_t));
+                    break;
+                }
+                case reshadefx::type::t_uint:
+                {
+                    const uint32_t value = static_cast<uint32_t>(values[i]);
+                    std::memcpy(dst + i * sizeof(uint32_t), &value, sizeof(uint32_t));
+                    break;
+                }
+                case reshadefx::type::t_bool:
+                {
+                    const VkBool32 value = values[i] != 0.0 ? VK_TRUE : VK_FALSE;
+                    std::memcpy(dst + i * sizeof(VkBool32), &value, sizeof(VkBool32));
+                    break;
+                }
+                default:
+                    return;
+            }
+        }
+    }
+
+    void ReshadeUniform::writeBool(void* mappedBuffer, bool value) const
+    {
+        const double scalar = value ? 1.0 : 0.0;
+        writeValues(mappedBuffer, &scalar, 1);
     }
 
     std::vector<std::shared_ptr<ReshadeUniform>> createReshadeUniforms(reshadefx::module module)
@@ -85,6 +147,22 @@ namespace VKIntox
             {
                 uniforms.push_back(std::make_shared<MouseDeltaUniform>(uniform));
             }
+            else if (source == "mousewheel")
+            {
+                uniforms.push_back(std::make_shared<MouseWheelUniform>(uniform));
+            }
+            else if (source == "overlay_open" || source == "ui_open")
+            {
+                uniforms.push_back(std::make_shared<OverlayOpenUniform>(uniform));
+            }
+            else if (source == "overlay_active" || source == "ui_active")
+            {
+                uniforms.push_back(std::make_shared<OverlayActiveUniform>(uniform));
+            }
+            else if (source == "overlay_hovered" || source == "ui_hovered")
+            {
+                uniforms.push_back(std::make_shared<OverlayHoveredUniform>(uniform));
+            }
             else if (source == "bufready_depth")
             {
                 uniforms.push_back(std::make_shared<DepthUniform>(uniform));
@@ -101,17 +179,16 @@ namespace VKIntox
         {
             Logger::err("Tried to create a FrameTimeUniform from a non frametime uniform_info");
         }
+        initUniform(uniformInfo);
         lastFrame = std::chrono::high_resolution_clock::now();
-        offset    = uniformInfo.offset;
-        size      = uniformInfo.size;
     }
     void FrameTimeUniform::update(void* mappedBuffer)
     {
         auto                                     currentFrame = std::chrono::high_resolution_clock::now();
         std::chrono::duration<float, std::milli> duration     = currentFrame - lastFrame;
         lastFrame                                             = currentFrame;
-        float frametime                                       = duration.count();
-        std::memcpy((uint8_t*) mappedBuffer + offset, &(frametime), sizeof(float));
+        const double frametime                                = duration.count();
+        writeValues(mappedBuffer, &frametime, 1);
     }
     FrameTimeUniform::~FrameTimeUniform()
     {
@@ -125,12 +202,17 @@ namespace VKIntox
         {
             Logger::err("Tried to create a FrameCountUniform from a non framecount uniform_info");
         }
-        offset = uniformInfo.offset;
-        size   = uniformInfo.size;
+        initUniform(uniformInfo);
     }
     void FrameCountUniform::update(void* mappedBuffer)
     {
-        std::memcpy((uint8_t*) mappedBuffer + offset, &(count), sizeof(int32_t));
+        if (type.is_boolean())
+            writeBool(mappedBuffer, (count & 1) == 0);
+        else
+        {
+            const double value = static_cast<double>(count);
+            writeValues(mappedBuffer, &value, 1);
+        }
         count++;
     }
     FrameCountUniform::~FrameCountUniform()
@@ -145,8 +227,7 @@ namespace VKIntox
         {
             Logger::err("Tried to create a DateUniform from a non date uniform_info");
         }
-        offset = uniformInfo.offset;
-        size   = uniformInfo.size;
+        initUniform(uniformInfo);
     }
     void DateUniform::update(void* mappedBuffer)
     {
@@ -154,7 +235,7 @@ namespace VKIntox
         // recompute when the second changes. Saves ~234 localtime_r calls/sec
         // at 235 FPS.
         static thread_local std::time_t lastSecond = 0;
-        static thread_local float cachedDate[4] = {};
+        static thread_local double cachedDate[4] = {};
 
         auto        now  = std::chrono::system_clock::now();
         std::time_t nowC = std::chrono::system_clock::to_time_t(now);
@@ -164,13 +245,13 @@ namespace VKIntox
             lastSecond = nowC;
             struct tm currentTimeBuf;
             localtime_r(&nowC, &currentTimeBuf);
-            cachedDate[0] = 1900.0f + static_cast<float>(currentTimeBuf.tm_year);
-            cachedDate[1] = 1.0f + static_cast<float>(currentTimeBuf.tm_mon);
-            cachedDate[2] = static_cast<float>(currentTimeBuf.tm_mday);
-            cachedDate[3] = static_cast<float>((currentTimeBuf.tm_hour * 60 + currentTimeBuf.tm_min) * 60 + currentTimeBuf.tm_sec);
+            cachedDate[0] = 1900.0 + static_cast<double>(currentTimeBuf.tm_year);
+            cachedDate[1] = 1.0 + static_cast<double>(currentTimeBuf.tm_mon);
+            cachedDate[2] = static_cast<double>(currentTimeBuf.tm_mday);
+            cachedDate[3] = static_cast<double>((currentTimeBuf.tm_hour * 60 + currentTimeBuf.tm_min) * 60 + currentTimeBuf.tm_sec);
         }
 
-        std::memcpy((uint8_t*) mappedBuffer + offset, cachedDate, sizeof(float) * 4);
+        writeValues(mappedBuffer, cachedDate, 4);
     }
     DateUniform::~DateUniform()
     {
@@ -184,16 +265,15 @@ namespace VKIntox
         {
             Logger::err("Tried to create a TimerUniform from a non timer uniform_info");
         }
-        start  = std::chrono::high_resolution_clock::now();
-        offset = uniformInfo.offset;
-        size   = uniformInfo.size;
+        initUniform(uniformInfo);
+        start = std::chrono::high_resolution_clock::now();
     }
     void TimerUniform::update(void* mappedBuffer)
     {
         auto                                     currentFrame = std::chrono::high_resolution_clock::now();
         std::chrono::duration<float, std::milli> duration     = currentFrame - start;
-        float                                    timer        = duration.count();
-        std::memcpy((uint8_t*) mappedBuffer + offset, &(timer), sizeof(float));
+        const double                             timer        = duration.count();
+        writeValues(mappedBuffer, &timer, 1);
     }
     TimerUniform::~TimerUniform()
     {
@@ -236,16 +316,38 @@ namespace VKIntox
                 stepAnnotation->type.is_floating_point() ? stepAnnotation->value.as_float[1] : static_cast<float>(stepAnnotation->value.as_int[1]);
         }
 
-        lastFrame = std::chrono::high_resolution_clock::now();
+        initUniform(uniformInfo);
 
-        offset = uniformInfo.offset;
-        size   = uniformInfo.size;
+        if (uniformInfo.has_initializer_value)
+        {
+            currentValue[0] = uniformInfo.type.is_floating_point()
+                ? uniformInfo.initializer_value.as_float[0]
+                : static_cast<float>(uniformInfo.initializer_value.as_int[0]);
+            if (components >= 2)
+            {
+                currentValue[1] = uniformInfo.type.is_floating_point()
+                    ? uniformInfo.initializer_value.as_float[1]
+                    : static_cast<float>(uniformInfo.initializer_value.as_int[1]);
+            }
+        }
+        else
+        {
+            currentValue[0] = min;
+        }
+        if (min > max)
+            std::swap(min, max);
+        currentValue[0] = std::clamp(currentValue[0], min, max);
+        if (currentValue[1] == 0.0f)
+            currentValue[1] = 1.0f;
+
+        lastFrame = std::chrono::high_resolution_clock::now();
     }
     void PingPongUniform::update(void* mappedBuffer)
     {
         auto currentFrame = std::chrono::high_resolution_clock::now();
 
         std::chrono::duration<float, std::ratio<1>> frameTime = currentFrame - lastFrame;
+        lastFrame = currentFrame;
 
         float increment = stepMax == 0 ? stepMin : (stepMin + std::fmod(static_cast<float>(tlRng()), stepMax - stepMin + 1.0f));
         if (currentValue[1] >= 0)
@@ -268,7 +370,8 @@ namespace VKIntox
                 currentValue[0] = min, currentValue[1] = 1.0f;
             }
         }
-        std::memcpy((uint8_t*) mappedBuffer + offset, currentValue, sizeof(float) * 2);
+        const double values[2] = {currentValue[0], currentValue[1]};
+        writeValues(mappedBuffer, values, 2);
     }
     PingPongUniform::~PingPongUniform()
     {
@@ -294,15 +397,14 @@ namespace VKIntox
         {
             max = maxAnnotation->type.is_integral() ? maxAnnotation->value.as_int[0] : static_cast<int>(maxAnnotation->value.as_float[0]);
         }
-        offset = uniformInfo.offset;
-        size   = uniformInfo.size;
+        initUniform(uniformInfo);
     }
     void RandomUniform::update(void* mappedBuffer)
     {
         if (min > max) std::swap(min, max);
         std::uniform_int_distribution<int32_t> dist(min, max);
-        int32_t value = dist(tlRng);
-        std::memcpy((uint8_t*) mappedBuffer + offset, &(value), sizeof(int32_t));
+        const double value = static_cast<double>(dist(tlRng));
+        writeValues(mappedBuffer, &value, 1);
     }
     RandomUniform::~RandomUniform()
     {
@@ -385,10 +487,7 @@ namespace VKIntox
         {
             Logger::err("Tried to create a KeyUniform from a non key uniform_info");
         }
-        offset = uniformInfo.offset;
-        size   = uniformInfo.size;
-        base   = uniformInfo.type.base;
-        components = std::max<uint32_t>(uniformInfo.type.components(), 1u);
+        initUniform(uniformInfo);
 
         uint32_t vk = 0;
         if (auto keycode = std::find_if(uniformInfo.annotations.begin(), uniformInfo.annotations.end(), [](const auto& a) { return a.name == "keycode"; });
@@ -444,45 +543,6 @@ namespace VKIntox
                       + (invert ? " inverted" : ""));
     }
 
-    // Bools are 4-byte VkBool32 in the uniform buffer (the SPIR-V codegen
-    // lowers them to ints), ints and uints are 4 bytes, floats are floats.
-    void KeyUniform::writeValue(void* mappedBuffer, bool value)
-    {
-        uint8_t* dst = (uint8_t*)mappedBuffer + offset;
-        for (uint32_t i = 0; i < components; ++i)
-        {
-            switch (base)
-            {
-                case reshadefx::type::t_bool:
-                {
-                    VkBool32 v = value ? VK_TRUE : VK_FALSE;
-                    std::memcpy(dst + i * sizeof(VkBool32), &v, sizeof(VkBool32));
-                    break;
-                }
-                case reshadefx::type::t_int:
-                {
-                    int32_t v = value ? 1 : 0;
-                    std::memcpy(dst + i * sizeof(int32_t), &v, sizeof(int32_t));
-                    break;
-                }
-                case reshadefx::type::t_uint:
-                {
-                    uint32_t v = value ? 1u : 0u;
-                    std::memcpy(dst + i * sizeof(uint32_t), &v, sizeof(uint32_t));
-                    break;
-                }
-                case reshadefx::type::t_float:
-                {
-                    float v = value ? 1.0f : 0.0f;
-                    std::memcpy(dst + i * sizeof(float), &v, sizeof(float));
-                    break;
-                }
-                default:
-                    return;
-            }
-        }
-    }
-
     void KeyUniform::update(void* mappedBuffer)
     {
         // an unusable or unmapped keycode never writes: the uniform keeps its
@@ -510,7 +570,7 @@ namespace VKIntox
         if (invert)
             value = !value;
 
-        writeValue(mappedBuffer, value);
+        writeBool(mappedBuffer, value);
     }
     KeyUniform::~KeyUniform()
     {
@@ -524,13 +584,68 @@ namespace VKIntox
         {
             Logger::err("Tried to create a MouseButtonUniform from a non mousebutton uniform_info");
         }
-        offset = uniformInfo.offset;
-        size   = uniformInfo.size;
+        initUniform(uniformInfo);
+
+        if (auto keycode = std::find_if(uniformInfo.annotations.begin(), uniformInfo.annotations.end(),
+                                        [](const auto& a) { return a.name == "keycode"; });
+            keycode != uniformInfo.annotations.end())
+        {
+            button = static_cast<uint32_t>(keycode->value.as_int[0]);
+        }
+        if (button > 4)
+        {
+            Logger::warn("mousebutton uniform uses an unsupported keycode (" + std::to_string(button) + ")");
+            button = 0xFFFFFFFFu;
+        }
+
+        if (auto modeAnnotation = std::find_if(uniformInfo.annotations.begin(), uniformInfo.annotations.end(),
+                                               [](const auto& a) { return a.name == "mode"; });
+            modeAnnotation != uniformInfo.annotations.end())
+        {
+            if (modeAnnotation->value.string_data == "toggle")
+                mode = Mode::toggle;
+            else if (modeAnnotation->value.string_data == "press")
+                mode = Mode::press;
+        }
+        else if (auto toggle = std::find_if(uniformInfo.annotations.begin(), uniformInfo.annotations.end(),
+                                            [](const auto& a) { return a.name == "toggle"; });
+                 toggle != uniformInfo.annotations.end() && toggle->value.as_int[0] != 0)
+        {
+            mode = Mode::toggle;
+        }
     }
     void MouseButtonUniform::update(void* mappedBuffer)
     {
-        VkBool32 keyDown = VK_FALSE; // TODO
-        std::memcpy((uint8_t*) mappedBuffer + offset, &(keyDown), sizeof(VkBool32));
+        if (button == 0xFFFFFFFFu)
+            return;
+
+        const MouseState mouse = getMouseState();
+        bool down = false;
+        switch (button)
+        {
+            case 0: down = mouse.leftButton; break;
+            case 1: down = mouse.rightButton; break;
+            case 2: down = mouse.middleButton; break;
+            default: break;
+        }
+
+        bool value = false;
+        switch (mode)
+        {
+            case Mode::hold:
+                value = down;
+                break;
+            case Mode::press:
+                value = down && !lastDown;
+                break;
+            case Mode::toggle:
+                if (down && !lastDown)
+                    toggleState = !toggleState;
+                value = toggleState;
+                break;
+        }
+        lastDown = down;
+        writeBool(mappedBuffer, value);
     }
     MouseButtonUniform::~MouseButtonUniform()
     {
@@ -544,13 +659,13 @@ namespace VKIntox
         {
             Logger::err("Tried to create a MousePointUniform from a non mousepoint uniform_info");
         }
-        offset = uniformInfo.offset;
-        size   = uniformInfo.size;
+        initUniform(uniformInfo);
     }
     void MousePointUniform::update(void* mappedBuffer)
     {
-        float point[2] = {0.0f, 0.0f}; // TODO
-        std::memcpy((uint8_t*) mappedBuffer + offset, point, sizeof(float) * 2);
+        const MouseState mouse = getMouseState();
+        const double point[2] = {static_cast<double>(mouse.x), static_cast<double>(mouse.y)};
+        writeValues(mappedBuffer, point, 2);
     }
     MousePointUniform::~MousePointUniform()
     {
@@ -564,15 +679,96 @@ namespace VKIntox
         {
             Logger::err("Tried to create a MouseDeltaUniform from a non mousedelta uniform_info");
         }
-        offset = uniformInfo.offset;
-        size   = uniformInfo.size;
+        initUniform(uniformInfo);
     }
     void MouseDeltaUniform::update(void* mappedBuffer)
     {
-        float delta[2] = {0.0f, 0.0f}; // TODO
-        std::memcpy((uint8_t*) mappedBuffer + offset, delta, sizeof(float) * 2);
+        const MouseState mouse = getMouseState();
+        const double delta[2] = {static_cast<double>(mouse.deltaX), static_cast<double>(mouse.deltaY)};
+        writeValues(mappedBuffer, delta, 2);
     }
     MouseDeltaUniform::~MouseDeltaUniform()
+    {
+    }
+
+    //////////////////////////////////////////////////////////////////////////////////////////////////////////
+    MouseWheelUniform::MouseWheelUniform(reshadefx::uniform_info uniformInfo)
+    {
+        auto source = std::find_if(uniformInfo.annotations.begin(), uniformInfo.annotations.end(), [](const auto& a) { return a.name == "source"; });
+        if (source->value.string_data != "mousewheel")
+        {
+            Logger::err("Tried to create a MouseWheelUniform from a non mousewheel uniform_info");
+        }
+        initUniform(uniformInfo);
+
+        auto annotationFloat = [&](const char* name, float fallback)
+        {
+            auto it = std::find_if(uniformInfo.annotations.begin(), uniformInfo.annotations.end(),
+                                   [&](const auto& a) { return a.name == name; });
+            if (it == uniformInfo.annotations.end())
+                return fallback;
+            return it->type.is_floating_point() ? it->value.as_float[0] : static_cast<float>(it->value.as_int[0]);
+        };
+        min = annotationFloat("min", 0.0f);
+        max = annotationFloat("max", 0.0f);
+        step = annotationFloat("step", 1.0f);
+        if (step == 0.0f)
+            step = 1.0f;
+
+        if (uniformInfo.has_initializer_value)
+            current = uniformInfo.type.is_floating_point()
+                ? uniformInfo.initializer_value.as_float[0]
+                : static_cast<float>(uniformInfo.initializer_value.as_int[0]);
+    }
+    void MouseWheelUniform::update(void* mappedBuffer)
+    {
+        const MouseState mouse = getMouseState();
+        current += mouse.scrollDelta * step;
+        if (min != max)
+            current = std::clamp(current, std::min(min, max), std::max(min, max));
+        const double values[2] = {current, mouse.scrollDelta};
+        writeValues(mappedBuffer, values, 2);
+    }
+    MouseWheelUniform::~MouseWheelUniform()
+    {
+    }
+
+    //////////////////////////////////////////////////////////////////////////////////////////////////////////
+    OverlayOpenUniform::OverlayOpenUniform(reshadefx::uniform_info uniformInfo)
+    {
+        initUniform(uniformInfo);
+    }
+    void OverlayOpenUniform::update(void* mappedBuffer)
+    {
+        writeBool(mappedBuffer, isOverlayOpen());
+    }
+    OverlayOpenUniform::~OverlayOpenUniform()
+    {
+    }
+
+    //////////////////////////////////////////////////////////////////////////////////////////////////////////
+    OverlayActiveUniform::OverlayActiveUniform(reshadefx::uniform_info uniformInfo)
+    {
+        initUniform(uniformInfo);
+    }
+    void OverlayActiveUniform::update(void* mappedBuffer)
+    {
+        writeBool(mappedBuffer, isOverlayActive());
+    }
+    OverlayActiveUniform::~OverlayActiveUniform()
+    {
+    }
+
+    //////////////////////////////////////////////////////////////////////////////////////////////////////////
+    OverlayHoveredUniform::OverlayHoveredUniform(reshadefx::uniform_info uniformInfo)
+    {
+        initUniform(uniformInfo);
+    }
+    void OverlayHoveredUniform::update(void* mappedBuffer)
+    {
+        writeBool(mappedBuffer, isOverlayHovered());
+    }
+    OverlayHoveredUniform::~OverlayHoveredUniform()
     {
     }
 
@@ -584,13 +780,11 @@ namespace VKIntox
         {
             Logger::err("Tried to create a DepthUniform from a non bufready_depth uniform_info");
         }
-        offset = uniformInfo.offset;
-        size   = uniformInfo.size;
+        initUniform(uniformInfo);
     }
     void DepthUniform::update(void* mappedBuffer)
     {
-        VkBool32 hasDepth = depthAvailable ? VK_TRUE : VK_FALSE;
-        std::memcpy((uint8_t*) mappedBuffer + offset, &(hasDepth), sizeof(VkBool32));
+        writeBool(mappedBuffer, depthAvailable);
     }
     DepthUniform::~DepthUniform()
     {

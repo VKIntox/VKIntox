@@ -30,6 +30,7 @@
 
 #include "util/util.hh"
 #include "input/common/keyboard_input.hh"
+#include "input/common/mouse_input.hh"
 #include "input/wayland/keyboard_input_wayland.hh"
 #include "input/wayland/mouse_input_wayland.hh"
 #include "input/wayland/wayland_input_common.hh"
@@ -1423,7 +1424,9 @@ namespace VKIntox
                 try
                 {
                     auto reshadeEffect = std::make_shared<ReshadeEffect>(
-                        logicalDevice, logicalSwapchain->format, logicalSwapchain->imageExtent,
+                        logicalDevice, logicalSwapchain->format,
+                        logicalSwapchain->swapchainCreateInfo.imageColorSpace,
+                        logicalSwapchain->imageExtent,
                         firstImages, secondImages, &effectRegistry, effectName, effectPath, customDefs,
                         effectRegistry.effectUniformsBaked(effectName));
                     logicalSwapchain->effects.push_back(reshadeEffect);
@@ -1664,6 +1667,7 @@ namespace VKIntox
                     auto rebuilt = std::make_shared<ReshadeEffect>(
                         logicalDevice,
                         swap->format,
+                        swap->swapchainCreateInfo.imageColorSpace,
                         swap->imageExtent,
                         reshade->chainInputImages(),
                         reshade->chainOutputImages(),
@@ -3297,6 +3301,9 @@ namespace VKIntox
                               + " image=" + std::to_string(pPresentInfo->pImageIndices[i]));
             }
         }
+
+        if (pPresentInfo)
+            beginMouseInputFrame();
 
         // Soft-disable fast path: panicLayer() has flipped this bit. The layer
         // is no longer trusted to touch the GPU, so we pass straight through

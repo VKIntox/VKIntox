@@ -31,6 +31,7 @@ namespace VKIntox
     public:
         ReshadeEffect(LogicalDevice*       logicalDevice,
                       VkFormat             format,
+                      VkColorSpaceKHR      colorSpace,
                       VkExtent2D           imageExtent,
                       std::vector<VkImage> inputImages,
                       std::vector<VkImage> outputImages,
@@ -123,8 +124,9 @@ namespace VKIntox
         reshadefx::module                     module;
         std::vector<VkDeviceMemory>           textureMemory;
 
-        VkFormat    inputOutputFormatUNORM = VK_FORMAT_UNDEFINED;
-        VkFormat    inputOutputFormatSRGB = VK_FORMAT_UNDEFINED;
+        VkFormat       inputOutputFormatUNORM = VK_FORMAT_UNDEFINED;
+        VkFormat       inputOutputFormatSRGB = VK_FORMAT_UNDEFINED;
+        VkColorSpaceKHR inputOutputColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
         VkFormat    stencilFormat = VK_FORMAT_UNDEFINED;
         VkExtent2D  stencilExtent = {};
         VkImage     stencilImage = VK_NULL_HANDLE;

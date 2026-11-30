@@ -2016,6 +2016,8 @@ namespace VKIntox
         const bool showFps = settingsManager.getShowFps();
         if (!backendInitialized || (!shellActive && !hasToasts && !showFps))
         {
+            setOverlayOpen(false);
+            setOverlayActive(false);
             // drop last frame's hitboxes, or they keep swallowing input.
             frameInputRects.clear();
             setInputRects(nullptr, 0);
@@ -2025,6 +2027,9 @@ namespace VKIntox
             setWaylandInputSurfaceRects(nullptr, 0);
             return VK_NULL_HANDLE;
         }
+
+        setOverlayOpen(visible);
+        setOverlayActive(shellActive);
 
         // hitboxes are rebuilt below; the gate is only on while the overlay (or
         // a toast) is actually on screen. Gate on visible, not shellActive:
