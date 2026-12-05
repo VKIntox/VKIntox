@@ -149,6 +149,12 @@ namespace VKIntox
     bool waitQueueIdleBounded(LogicalDevice* logicalDevice, const char* reason,
                               uint32_t timeoutMs = kQueueIdleTimeoutMs);
 
+    // Calls QueueSubmit under the device's submit mutex. Every layer-side and
+    // intercepted application submission goes through here, so the bounded
+    // queue-idle probe cannot race the app on the same VkQueue.
+    VkResult submitToQueue(LogicalDevice* logicalDevice, VkQueue queue, uint32_t submitCount,
+                           const VkSubmitInfo* pSubmits, VkFence fence);
+
     // records one submitted batch in the device's small submit journal; the
     // image index is a label for the dump, not a real image when unknown
     void recordSubmittedBatch(LogicalDevice* logicalDevice, const char* kind, uint32_t imageIndex,

@@ -118,6 +118,16 @@ namespace VKIntox
         entry.fence           = fence;
     }
 
+    VkResult submitToQueue(LogicalDevice* logicalDevice, VkQueue queue, uint32_t submitCount,
+                           const VkSubmitInfo* pSubmits, VkFence fence)
+    {
+        if (!logicalDevice)
+            return VK_ERROR_DEVICE_LOST;
+
+        std::lock_guard<std::mutex> lock(logicalDevice->queueSubmitMutex);
+        return logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+    }
+
     bool waitQueueIdleBounded(LogicalDevice* logicalDevice, const char* reason, uint32_t timeoutMs)
     {
         if (!logicalDevice || logicalDevice->queue == VK_NULL_HANDLE)
@@ -137,7 +147,7 @@ namespace VKIntox
 
         VkSubmitInfo emptySubmit = {};
         emptySubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        VkResult result = logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &emptySubmit, fence);
+        VkResult result = submitToQueue(logicalDevice, logicalDevice->queue, 1, &emptySubmit, fence);
         if (result == VK_SUCCESS)
         {
             result = logicalDevice->vkd.WaitForFences(logicalDevice->device, 1, &fence, VK_TRUE,

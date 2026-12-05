@@ -119,12 +119,16 @@ namespace VKIntox
         if (!isX11())
             return;
         const bool active = blockingEnabled.load(std::memory_order_acquire) && blocked.load(std::memory_order_acquire);
-        std::vector<InputRect> rects;
+        if (active)
         {
-            std::lock_guard<std::mutex> lock(rectMutex);
-            rects = inputRects;
+            // Block the whole window, not the published hitboxes. The game may
+            // scale, offset or reparent its window under a translation layer,
+            // so hitbox coordinates are not trustworthy there; a full shield
+            // still stops the core pointer events.
+            x11SetFullWindowShield(true);
+            return;
         }
-        x11UpdateInputShields(active ? rects.data() : nullptr, active ? static_cast<int>(rects.size()) : 0, active);
+        x11UpdateInputShields(nullptr, 0, false);
     }
 
     void setInputRects(const InputRect* rects, int count)

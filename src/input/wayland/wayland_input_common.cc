@@ -31,12 +31,15 @@ namespace VKIntox
     static wl_subsurface* inputSubsurface = nullptr;
     static wl_region* inputRegion = nullptr;
     static wl_buffer* inputBuffer = nullptr;
+    static wl_buffer* attachedInputBuffer = nullptr;
     static wl_shm_pool* inputPool = nullptr;
     static void* inputBufferData = nullptr;
     static size_t inputBufferSize = 0;
     static int inputShmFd = -1;
     static int inputBufferWidth = 0;
     static int inputBufferHeight = 0;
+    static int inputSurfaceExtentWidth = 0;
+    static int inputSurfaceExtentHeight = 0;
     static float inputSurfaceX = 0.0f;
     static float inputSurfaceY = 0.0f;
     // last published rect set, so an unchanged overlay doesn't churn the
@@ -132,6 +135,8 @@ namespace VKIntox
     {
         if (inputBuffer)
         {
+            if (attachedInputBuffer == inputBuffer)
+                attachedInputBuffer = nullptr;
             wl_buffer_destroy(inputBuffer);
             inputBuffer = nullptr;
         }
@@ -264,17 +269,67 @@ namespace VKIntox
         return inputSurfaceY;
     }
 
+    void setWaylandInputSurfaceExtent(int width, int height)
+    {
+        if (width > 0 && height > 0)
+        {
+            inputSurfaceExtentWidth = width;
+            inputSurfaceExtentHeight = height;
+        }
+    }
+
     void setWaylandInputSurfaceRects(const InputRect* rects, int count)
     {
         if (!inputSurface)
             return;
 
-        std::vector<InputRect> valid;
-        valid.reserve(count > 0 ? static_cast<size_t>(count) : 0);
-        for (int i = 0; i < count; ++i)
+        if (!inputBlockingEnabled())
         {
-            if (rects[i].width > 0.0f && rects[i].height > 0.0f)
-                valid.push_back(rects[i]);
+            // Blocking is off (or unsupported in this translation layer). Drop
+            // the capture surface's region and buffer instead of leaving a
+            // live subsurface over the game; that is what freezes/lags the
+            // cursor on Sober.
+            if (!inputSurfaceRects.empty() || inputBuffer)
+            {
+                inputSurfaceRects.clear();
+                inputSurfaceX = 0.0f;
+                inputSurfaceY = 0.0f;
+                if (inputRegion)
+                {
+                    wl_region_destroy(inputRegion);
+                    inputRegion = wl_compositor_create_region(compositor);
+                }
+                if (inputRegion)
+                    wl_surface_set_input_region(inputSurface, inputRegion);
+                wl_surface_attach(inputSurface, nullptr, 0, 0);
+                attachedInputBuffer = nullptr;
+                wl_surface_commit(inputSurface);
+                if (wl_display* display = getWaylandDisplay())
+                    wl_display_flush(display);
+                destroyInputBuffer();
+            }
+            return;
+        }
+
+        std::vector<InputRect> valid;
+        if (count > 0 && inputSurfaceExtentWidth > 0 && inputSurfaceExtentHeight > 0)
+        {
+            // Whole-window capture while the overlay is up. Hitboxes from a
+            // translation layer are not trustworthy (scaled/offset window),
+            // and a single stable surface also avoids the enter/leave churn
+            // that made Sober's cursor stick.
+            valid.push_back(InputRect{0.0f, 0.0f,
+                                      static_cast<float>(inputSurfaceExtentWidth),
+                                      static_cast<float>(inputSurfaceExtentHeight)});
+        }
+        else
+        {
+            valid.reserve(count > 0 ? static_cast<size_t>(count) : 0);
+            for (int i = 0; i < count; ++i)
+            {
+                if (rects[i].width > 0.0f && rects[i].height > 0.0f)
+                    valid.push_back(rects[i]);
+            }
         }
 
         // the overlay calls this every frame; only churn the compositor when the
@@ -295,9 +350,9 @@ namespace VKIntox
             inputSurfaceX = 0.0f;
             inputSurfaceY = 0.0f;
             wl_surface_set_input_region(inputSurface, inputRegion); // empty => pass-through
-            // detach the buffer: the subsurface stays mapped with the stale
-            // one otherwise, keeping a ghost surface above the game
-            wl_surface_attach(inputSurface, nullptr, 0, 0);
+            // Keep the (fully transparent) buffer attached. Detaching unmaps
+            // the surface, and an unmapped surface loses pointer focus until
+            // the user re-enters; on Sober that reads as a frozen cursor.
             wl_surface_commit(inputSurface);
             if (wl_display* display = getWaylandDisplay())
                 wl_display_flush(display);
@@ -322,6 +377,7 @@ namespace VKIntox
         if (w <= 0 || h <= 0 || !ensureInputBuffer(w, h))
             return;
 
+        const bool moved = inputSurfaceX != minX || inputSurfaceY != minY;
         inputSurfaceX = minX;
         inputSurfaceY = minY;
 
@@ -331,9 +387,14 @@ namespace VKIntox
                           static_cast<int>(r.x - minX), static_cast<int>(r.y - minY),
                           static_cast<int>(r.width), static_cast<int>(r.height));
         }
-        wl_subsurface_set_position(inputSubsurface, static_cast<int>(minX), static_cast<int>(minY));
+        if (moved)
+            wl_subsurface_set_position(inputSubsurface, static_cast<int>(minX), static_cast<int>(minY));
         wl_surface_set_input_region(inputSurface, inputRegion);
-        wl_surface_attach(inputSurface, inputBuffer, 0, 0);
+        if (attachedInputBuffer != inputBuffer)
+        {
+            wl_surface_attach(inputSurface, inputBuffer, 0, 0);
+            attachedInputBuffer = inputBuffer;
+        }
         wl_surface_commit(inputSurface);
         if (wl_display* display = getWaylandDisplay())
             wl_display_flush(display);

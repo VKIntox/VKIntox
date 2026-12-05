@@ -97,6 +97,11 @@ namespace VKIntox
         VkPhysicalDevice         physicalDevice;
         VkInstance               instance;
         VkQueue                  queue;
+        // All host submits to this device's queues are serialized through
+        // submitToQueue(): Vulkan requires external synchronization, and the
+        // bounded queue-idle helper injects an empty submit that must not race
+        // the app's own vkQueueSubmit.
+        std::mutex               queueSubmitMutex;
         uint32_t                 queueFamilyIndex;
         VkCommandPool            commandPool;
         // Shared driver pipeline cache. Rebuilt effects reuse compiled pipelines

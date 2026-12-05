@@ -523,7 +523,7 @@ namespace VKIntox
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &commandBuffer;
-        vr = logicalDevice->vkd.QueueSubmit(queue, 1, &submitInfo, VK_NULL_HANDLE);
+        vr = submitToQueue(logicalDevice, queue, 1, &submitInfo, VK_NULL_HANDLE);
         ASSERT_VULKAN(vr);
         logicalDevice->vkd.QueueWaitIdle(queue);
 
@@ -857,6 +857,7 @@ namespace VKIntox
 
     // Detected game info (set once at init, used by overlay for profiles)
     static std::string detectedGameName;
+
     static std::string activeProfileName;
     static std::string activeProfilePath;
     static std::string activeShaderProfilePath;
@@ -1879,7 +1880,7 @@ namespace VKIntox
         VkFence overlayFence = logicalDevice->imguiOverlay->getCommandBufferFence(index);
         recordSubmittedBatch(logicalDevice, "overlay", index,
                              swapchain->semaphores[index], swapchain->overlaySemaphores[index], overlayFence);
-        VkResult vr = logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &overlaySubmit, overlayFence);
+        VkResult vr = submitToQueue(logicalDevice, logicalDevice->queue, 1, &overlaySubmit, overlayFence);
         if (vr == VK_SUCCESS)
             outSemaphore = swapchain->overlaySemaphores[index];
 
@@ -2549,6 +2550,9 @@ namespace VKIntox
             logicalSwapchain->passthrough         = true;
             logicalSwapchain->format              = forwardCreateInfo.imageFormat;
             logicalSwapchain->imageExtent         = forwardCreateInfo.imageExtent;
+            if (isWayland())
+                setWaylandInputSurfaceExtent(static_cast<int>(forwardCreateInfo.imageExtent.width),
+                                             static_cast<int>(forwardCreateInfo.imageExtent.height));
             logicalSwapchain->imageCount          = 0;
             logicalSwapchain->useMutableFormat    = false;
             swapchainMap[*swapchain] = logicalSwapchain;
@@ -2637,6 +2641,9 @@ namespace VKIntox
         logicalSwapchain->logicalDevice      = logicalDevice;
         logicalSwapchain->swapchainCreateInfo = *pCreateInfo;
         logicalSwapchain->imageExtent         = modifiedCreateInfo.imageExtent;
+        if (isWayland())
+            setWaylandInputSurfaceExtent(static_cast<int>(modifiedCreateInfo.imageExtent.width),
+                                         static_cast<int>(modifiedCreateInfo.imageExtent.height));
         logicalSwapchain->format              = modifiedCreateInfo.imageFormat;
         logicalSwapchain->imageCount          = 0;
         logicalSwapchain->useMutableFormat    = useMutableFormat;
@@ -3081,7 +3088,7 @@ namespace VKIntox
         {
             if (logicalDevice)
             {
-                VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+                VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
                 reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough)", passthroughResult);
                 if (passthroughResult == VK_ERROR_DEVICE_LOST)
                     panicLayer(logicalDevice, "Vulkan device lost during QueueSubmit passthrough");
@@ -3097,7 +3104,7 @@ namespace VKIntox
         VkImageLayout sourceLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (!logicalDevice->depthCopy.consume(captureDepth, sourceLayout))
         {
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during QueueSubmit passthrough");
@@ -3107,7 +3114,7 @@ namespace VKIntox
             && settingsManager.getDepthCaptureMethod() >= 1
             && settingsManager.getDepthResolveMode() == 1)
         {
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(sample-zero msaa passthrough)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during sample-zero msaa passthrough");
@@ -3124,7 +3131,7 @@ namespace VKIntox
         if (!depthValid)
         {
             Logger::debug("QueueSubmit v3: skipping invalid/stale depth state");
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough-invalid-depth)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during invalid-depth passthrough");
@@ -3151,7 +3158,7 @@ namespace VKIntox
 
         if (storageImage == VK_NULL_HANDLE)
         {
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough-no-depth-storage)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during no-depth-storage passthrough");
@@ -3364,21 +3371,21 @@ namespace VKIntox
             // app submits go through untouched, fence included. the copy rides
             // its own submit so an app-side fence wait can never be starved,
             // and its barriers still order it after the frame's depth writes.
-            submitResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            submitResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             if (submitResult == VK_SUCCESS)
             {
                 VkSubmitInfo copySubmitInfo = {};
                 copySubmitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                 copySubmitInfo.commandBufferCount = 1;
                 copySubmitInfo.pCommandBuffers = &copyCB;
-                submitResult = logicalDevice->vkd.QueueSubmit(queue, 1, &copySubmitInfo, slotFence);
+                submitResult = submitToQueue(logicalDevice, queue, 1, &copySubmitInfo, slotFence);
 
             }
         });
 
         if (ringBusy)
         {
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough-ring-busy)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during QueueSubmit passthrough");
@@ -3394,7 +3401,7 @@ namespace VKIntox
                 return slotFenceError;
             }
             Logger::warn("QueueSubmit v3: depth copy ring fence status failed (" + std::to_string(slotFenceError) + ")");
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough-ring-status)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during QueueSubmit passthrough");
@@ -3535,8 +3542,7 @@ namespace VKIntox
                     oi.pSignalSemaphores = &swap->overlaySemaphores[index];
 
                     VkFence overlayFence = passThroughDevice->imguiOverlay->getCommandBufferFence(index);
-                    VkResult vr = passThroughDevice->vkd.QueueSubmit(
-                        passThroughDevice->queue, 1, &oi, overlayFence);
+                    VkResult vr = submitToQueue(passThroughDevice.get(), passThroughDevice->queue, 1, &oi, overlayFence);
                     if (vr != VK_SUCCESS)
                     {
                         Logger::err("Toast-only overlay submit failed: " + std::to_string(vr));
@@ -4320,7 +4326,7 @@ namespace VKIntox
                 recordSubmittedBatch(logicalDevice, "effect", index,
                                      submitInfo.waitSemaphoreCount > 0 ? submitInfo.pWaitSemaphores[0] : VK_NULL_HANDLE,
                                      logicalSwapchain->semaphores[index], effectFence);
-                vr = logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &submitInfo, effectFence);
+                vr = submitToQueue(logicalDevice, logicalDevice->queue, 1, &submitInfo, effectFence);
                 if (vr == VK_SUCCESS && index < logicalSwapchain->effectSubmitFenceUsed.size())
                     logicalSwapchain->effectSubmitFenceUsed[index] = true;
             }

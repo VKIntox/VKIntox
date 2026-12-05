@@ -432,6 +432,29 @@ namespace VKIntox
         XFlush(g_display);
     }
 
+    void x11SetFullWindowShield(bool active)
+    {
+        if (x11Display() == nullptr)
+            return;
+
+        const Window parent = (Window)x11GameWindow();
+        if (!active || parent == 0)
+        {
+            x11UpdateInputShields(nullptr, 0, false);
+            return;
+        }
+
+        XWindowAttributes attributes{};
+        if (!XGetWindowAttributes(g_display, parent, &attributes) ||
+            attributes.width <= 0 || attributes.height <= 0)
+            return;
+
+        InputRect whole{0.0f, 0.0f,
+                        static_cast<float>(attributes.width),
+                        static_cast<float>(attributes.height)};
+        x11UpdateInputShields(&whole, 1, true);
+    }
+
     bool x11GrabActive()
     {
         return g_keyboardGrabActive.load(std::memory_order_acquire);

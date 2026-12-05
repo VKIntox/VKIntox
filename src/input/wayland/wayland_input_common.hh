@@ -48,6 +48,12 @@ namespace VKIntox
     // letting the pointer pass through to the game.
     void setWaylandInputSurfaceRects(const InputRect* rects, int count);
 
+    // The game window's size in surface coordinates. When known, the capture
+    // surface covers the whole window while the overlay is up instead of only
+    // the published hitboxes; translated apps can scale or offset the game
+    // window, and a full surface still takes the pointer focus.
+    void setWaylandInputSurfaceExtent(int width, int height);
+
     // Call once at the start of each frame to allow a fresh dispatch.
     // Without this, dispatchWaylandInputEvents() deduplicates within a frame.
     void beginWaylandInputFrame();

@@ -212,7 +212,7 @@ namespace VKIntox
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers    = &commandBuffer;
 
-        logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &submitInfo, VK_NULL_HANDLE);
+        submitToQueue(logicalDevice, logicalDevice->queue, 1, &submitInfo, VK_NULL_HANDLE);
         if (!waitQueueIdleBounded(logicalDevice, "image upload sync"))
         {
             // the upload may still be reading these; a later idle releases them
@@ -315,7 +315,7 @@ namespace VKIntox
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers    = &commandBuffer;
 
-        logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &submitInfo, VK_NULL_HANDLE);
+        submitToQueue(logicalDevice, logicalDevice->queue, 1, &submitInfo, VK_NULL_HANDLE);
         if (!waitQueueIdleBounded(logicalDevice, "image layout sync"))
         {
             // the transition may still be pending; free the buffer behind a later idle

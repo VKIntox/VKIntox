@@ -10,6 +10,7 @@
 #include "config/settings_manager.hh"
 #include "layer/internal.hh"
 #include "render/device/logical_device.hh"
+#include "render/device/vk_handle.hh"
 #include "render/resources/buffer.hh"
 #include "render/resources/image.hh"
 #include "util/async_writer.hh"
@@ -605,7 +606,7 @@ namespace VKIntox
             si.pCommandBuffers = &cb;
 
             constexpr uint64_t kReadbackTimeoutNs = 2ull * 1000ull * 1000ull * 1000ull;
-            const VkResult submitted = logicalDevice->vkd.QueueSubmit(queue, 1, &si, fence);
+            const VkResult submitted = submitToQueue(logicalDevice, queue, 1, &si, fence);
             const VkResult waited = submitted == VK_SUCCESS
                 ? logicalDevice->vkd.WaitForFences(logicalDevice->device, 1, &fence, VK_TRUE, kReadbackTimeoutNs)
                 : submitted;
