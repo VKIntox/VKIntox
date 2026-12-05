@@ -12,12 +12,16 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <span>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -30,7 +34,8 @@ namespace VKIntox::FrameGen
     namespace
     {
 #ifdef VKINTOX_HAVE_FG_ENGINE
-        std::mutex apiMutex;
+        // serializes backend creation, which rewrites process environment
+        std::mutex envMutex;
 #endif
 
         class ScopedEnvironment
@@ -281,6 +286,46 @@ namespace VKIntox::FrameGen
 #endif
     }
 
+    namespace
+    {
+        struct CachedEngine
+        {
+            bool halfPrecision = false;
+            std::string dllPath;
+            std::shared_ptr<EngineInstance> instance;
+        };
+        std::mutex engineCacheMutex;
+        std::unordered_map<LogicalDevice*, CachedEngine> engineCache;
+    }
+
+    std::shared_ptr<EngineInstance> sharedEngineInstance(LogicalDevice* logicalDevice,
+                                                         bool halfPrecision,
+                                                         const std::string& dllPath)
+    {
+        std::lock_guard<std::mutex> lock(engineCacheMutex);
+        auto it = engineCache.find(logicalDevice);
+        if (it != engineCache.end() && it->second.instance
+            && it->second.halfPrecision == halfPrecision && it->second.dllPath == dllPath)
+            return it->second.instance;
+        // live swapchains keep the old backend through their own reference
+        auto instance = std::make_shared<EngineInstance>(logicalDevice, halfPrecision, dllPath);
+        engineCache[logicalDevice] = CachedEngine{halfPrecision, dllPath, instance};
+        return instance;
+    }
+
+    void releaseEngineInstance(LogicalDevice* logicalDevice)
+    {
+        std::shared_ptr<EngineInstance> doomed;
+        {
+            std::lock_guard<std::mutex> lock(engineCacheMutex);
+            auto it = engineCache.find(logicalDevice);
+            if (it == engineCache.end())
+                return;
+            doomed = std::move(it->second.instance);
+            engineCache.erase(it);
+        }
+    }
+
     std::string modelPackagePath()
     {
         if (const char* overridePath = std::getenv("MAKO_FG_PACKAGE"); overridePath && *overridePath)
@@ -310,7 +355,7 @@ namespace VKIntox::FrameGen
                                    bool halfPrecision,
                                    const std::string& dllPath)
     {
-        std::lock_guard<std::mutex> lock(apiMutex);
+        std::lock_guard<std::mutex> lock(envMutex);
         const std::string package = modelPackagePath();
         std::optional<std::filesystem::path> modelPackage;
         std::unique_ptr<ScopedEnvironment> packageEnvironment;
@@ -350,7 +395,7 @@ namespace VKIntox::FrameGen
             return;
         try
         {
-            std::lock_guard<std::mutex> lock(apiMutex);
+            std::lock_guard<std::mutex> lock(m_owner->apiMutex());
             auto* backend = static_cast<mako::backend::Instance*>(m_instance);
             auto* context = static_cast<mako::backend::Context*>(m_object.get());
             backend->setContextLossHandler(*context, {});
@@ -360,6 +405,8 @@ namespace VKIntox::FrameGen
         {
         }
         m_object.release();
+        m_instance = nullptr;
+        m_owner.reset();
     }
 
     void EngineContext::ObjectDeleter::operator()(void* p) const
@@ -367,14 +414,16 @@ namespace VKIntox::FrameGen
         (void)p;
     }
 
-    EngineContext::EngineContext(EngineInstance& instance,
+    EngineContext::EngineContext(std::shared_ptr<EngineInstance> instance,
                                  FileDescriptorScope& descriptors,
                                  uint32_t width, uint32_t height,
                                  bool highPrecision,
                                  uint32_t flowScale, bool performanceMode)
-        : m_instance(instance.handle())
+        : m_owner(std::move(instance)), m_instance(m_owner ? m_owner->handle() : nullptr)
     {
-        std::lock_guard<std::mutex> lock(apiMutex);
+        if (!m_instance)
+            throw std::runtime_error("FG engine instance missing");
+        std::lock_guard<std::mutex> lock(m_owner->apiMutex());
         FileDescriptors fds = descriptors.release();
         auto* backend = static_cast<mako::backend::Instance*>(m_instance);
         mako::backend::Context& context = backend->openContext(
@@ -397,11 +446,55 @@ namespace VKIntox::FrameGen
             return false;
         try
         {
-            std::lock_guard<std::mutex> lock(apiMutex);
+            std::lock_guard<std::mutex> lock(m_owner->apiMutex());
             if (contextLost())
                 return false;
             static_cast<mako::backend::Instance*>(m_instance)->scheduleFrames(
                 *static_cast<mako::backend::Context*>(m_object.get()));
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    bool EngineContext::scheduleFrames(const float* timestamps, uint32_t count,
+                                       uint64_t realIntervalNs) noexcept
+    {
+        if (count == 0)
+            return scheduleHistory(realIntervalNs);
+        if (!m_object || !m_instance || !timestamps || contextLost())
+            return false;
+        try
+        {
+            std::lock_guard<std::mutex> lock(m_owner->apiMutex());
+            if (contextLost())
+                return false;
+            static_cast<mako::backend::Instance*>(m_instance)->scheduleFrames(
+                *static_cast<mako::backend::Context*>(m_object.get()),
+                std::span<const float>(timestamps, count),
+                std::chrono::nanoseconds(static_cast<int64_t>(realIntervalNs)));
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    bool EngineContext::scheduleHistory(uint64_t realIntervalNs) noexcept
+    {
+        if (!m_object || !m_instance || contextLost())
+            return false;
+        try
+        {
+            std::lock_guard<std::mutex> lock(m_owner->apiMutex());
+            if (contextLost())
+                return false;
+            static_cast<mako::backend::Instance*>(m_instance)->scheduleFrameHistory(
+                *static_cast<mako::backend::Context*>(m_object.get()),
+                std::chrono::nanoseconds(static_cast<int64_t>(realIntervalNs)));
             return true;
         }
         catch (...)
@@ -416,7 +509,7 @@ namespace VKIntox::FrameGen
             return true;
         try
         {
-            std::lock_guard<std::mutex> lock(apiMutex);
+            std::lock_guard<std::mutex> lock(m_owner->apiMutex());
             if (contextLost())
                 return true;
             return static_cast<mako::backend::Context*>(m_object.get())->waitForIdle(timeoutNs);
@@ -447,7 +540,7 @@ namespace VKIntox::FrameGen
             return false;
         try
         {
-            std::lock_guard<std::mutex> lock(apiMutex);
+            std::lock_guard<std::mutex> lock(m_owner->apiMutex());
             static_cast<mako::backend::Instance*>(m_instance)->setContextLossHandler(
                 *static_cast<mako::backend::Context*>(m_object.get()), std::move(handler));
             return true;
@@ -477,13 +570,15 @@ namespace VKIntox::FrameGen
         (void)p;
     }
 
-    EngineContext::EngineContext(EngineInstance&, FileDescriptorScope&, uint32_t, uint32_t,
+    EngineContext::EngineContext(std::shared_ptr<EngineInstance>, FileDescriptorScope&, uint32_t, uint32_t,
                                  bool, uint32_t, bool)
     {
         throw std::runtime_error("FG engine disabled at build time");
     }
 
     bool EngineContext::scheduleFrames() noexcept { return false; }
+    bool EngineContext::scheduleFrames(const float*, uint32_t, uint64_t) noexcept { return false; }
+    bool EngineContext::scheduleHistory(uint64_t) noexcept { return false; }
     bool EngineContext::waitForIdle(uint64_t) noexcept { return true; }
     bool EngineContext::contextLost() const noexcept { return true; }
     bool EngineContext::setLossHandler(std::function<void()>) noexcept { return false; }

@@ -102,6 +102,14 @@ namespace VKIntox
         // bounded queue-idle helper injects an empty submit that must not race
         // the app's own vkQueueSubmit.
         std::mutex               queueSubmitMutex;
+        // owned by the FG presenter thread; null when the family had no spare queue
+        VkQueue                  fgPresentQueue = VK_NULL_HANDLE;
+        // FG GPU work (upload, generated-frame copies). Kept off the game's
+        // queue: those submits wait on the generator, and on the game's queue
+        // they held the game's next frame until every generated frame was
+        // done. Null when the family had no second spare queue.
+        VkQueue                  fgWorkQueue = VK_NULL_HANDLE;
+        std::mutex               fgWorkQueueMutex;
         uint32_t                 queueFamilyIndex;
         VkCommandPool            commandPool;
         // Shared driver pipeline cache. Rebuilt effects reuse compiled pipelines

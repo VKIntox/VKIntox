@@ -192,6 +192,13 @@ namespace VKIntox
         void recordOverlayDrawData(VkCommandBuffer cmd, uint32_t imageIndex,
                                    VkImageView imageView, uint32_t width, uint32_t height);
 
+        // Drops every framebuffer built on one of these views. Called by the
+        // swapchain teardown (queue already idle) before it destroys them:
+        // the caches are keyed by raw handle, and a recreated swapchain's
+        // views routinely reuse the old handle values, which used to hand a
+        // framebuffer with a dead attachment to the next render pass.
+        void releaseImageViews(const std::vector<VkImageView>& views);
+
         // Get fence for command buffer synchronization (used by vkintox.cpp submit)
         VkFence getCommandBufferFence(uint32_t imageIndex) const
         {
@@ -318,6 +325,8 @@ namespace VKIntox
         };
         std::vector<ReplayFramebuffer> replayFramebuffers;
         void destroyReplayFramebuffers();
+        // grows the per-image command buffers and fences to `count`
+        bool ensureImageSlots(uint32_t count);
 
         // One full-resolution overlay snapshot used only while the shell opens
         // or closes. The live ImGui layout is never resized for the transition.

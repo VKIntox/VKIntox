@@ -22,6 +22,14 @@ namespace VKIntox
     static bool leftButton = false;
     static bool rightButton = false;
     static bool middleButton = false;
+    // A press stays visible until the overlay has polled it once. Without
+    // this, a click whose press and release both arrived between two overlay
+    // frames left the state "up" at both polls, and ImGui never saw it. With
+    // frame generation the overlay only updates on real frames (50 fps at x4,
+    // fewer while an engine rebuilds), so quick clicks were routinely lost.
+    static bool leftPressLatched = false;
+    static bool rightPressLatched = false;
+    static bool middlePressLatched = false;
     static float scrollAccumulator = 0.0f;
 
     // Per-frame flag: true when axis_discrete or axis_value120 fired for this
@@ -118,15 +126,15 @@ namespace VKIntox
         {
             case 0x110:
                 leftButton = pressed;
-                if (pressed) leftPressTime = now;
+                if (pressed) { leftPressTime = now; leftPressLatched = true; }
                 break;
             case 0x111:
                 rightButton = pressed;
-                if (pressed) rightPressTime = now;
+                if (pressed) { rightPressTime = now; rightPressLatched = true; }
                 break;
             case 0x112:
                 middleButton = pressed;
-                if (pressed) middlePressTime = now;
+                if (pressed) { middlePressTime = now; middlePressLatched = true; }
                 break;
         }
     }
@@ -243,15 +251,15 @@ namespace VKIntox
         {
             case 0x110:
                 leftButton = pressed;
-                if (pressed) leftPressTime = now;
+                if (pressed) { leftPressTime = now; leftPressLatched = true; }
                 break;
             case 0x111:
                 rightButton = pressed;
-                if (pressed) rightPressTime = now;
+                if (pressed) { rightPressTime = now; rightPressLatched = true; }
                 break;
             case 0x112:
                 middleButton = pressed;
-                if (pressed) middlePressTime = now;
+                if (pressed) { middlePressTime = now; middlePressLatched = true; }
                 break;
         }
     }
@@ -324,9 +332,10 @@ namespace VKIntox
 
         state.x = pointerX;
         state.y = pointerY;
-        state.leftButton = leftButton;
-        state.rightButton = rightButton;
-        state.middleButton = middleButton;
+        state.leftButton = leftButton || leftPressLatched;
+        state.rightButton = rightButton || rightPressLatched;
+        state.middleButton = middleButton || middlePressLatched;
+        leftPressLatched = rightPressLatched = middlePressLatched = false;
         state.scrollDelta = scrollAccumulator;
         scrollAccumulator = 0.0f;
 

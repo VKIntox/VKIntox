@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <string>
 
 #include "vendor/imgui/imgui.h"
 
@@ -82,7 +83,7 @@ namespace VKIntox
                 "Generate frames");
             ImGui::SetCursorScreenPos(ImVec2(textX, row.Min.y + 12.0f * d + titleSize.y + 4.0f * d));
             ImGui::PushTextWrapPos(row.Max.x - switchW - 20.0f * d);
-            UI::TextSupport("Generate frames using MAKO. This forces FIFO while on.");
+            UI::TextSupport("Generate frames using MAKO.");
             ImGui::PopTextWrapPos();
             ImGui::SetCursorScreenPos(ImVec2(row.Max.x - switchW, row.GetCenter().y - rowH * 0.5f));
             if (!available)
@@ -115,6 +116,16 @@ namespace VKIntox
                 {
                     settingsManager.setFgMultiplier(multiplierIndex + 2);
                     saveSettings();
+                }
+
+                const uint32_t cap = FrameGen::sessionMultiplierCap();
+                if (cap >= 2 && static_cast<uint32_t>(settingsManager.getFgMultiplier()) > cap)
+                {
+                    ImGui::PushTextWrapPos(0.0f);
+                    UI::TextSupport(("This game session has room for x" + std::to_string(cap)
+                        + ". Keep Generate frames on and restart the game to use x"
+                        + std::to_string(settingsManager.getFgMultiplier()) + ".").c_str());
+                    ImGui::PopTextWrapPos();
                 }
 
                 int flowIndex = FlowScaleIndex(settingsManager.getFgFlowScale());

@@ -122,4 +122,6 @@
     FORVKFUNC(ResetFences) \
     FORVKFUNC(UnmapMemory) \
     FORVKFUNC(UpdateDescriptorSets) \
-    FORVKFUNC(WaitForFences)
+    FORVKFUNC(WaitForFences) \
+    FORVKFUNC(WaitSemaphores) \
+    FORVKFUNC(WaitSemaphoresKHR)

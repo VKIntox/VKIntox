@@ -3,6 +3,9 @@
 #include <vector>
 #include <memory>
 #include <unordered_map>
+#include <atomic>
+#include <string>
+#include <thread>
 
 #include "effects/runtime/effect.hh"
 
@@ -141,6 +144,34 @@ namespace VKIntox
         // FG frame generation; lives with the swapchain so a rebuild drops
         // the engine objects with it
         std::unique_ptr<FrameGen::FgSwapchain> fg;
+        // engines replaced in place by a settings change. Their last
+        // generated frames may still be queued for presentation, so they are
+        // kept until every image has cycled through acquire again (or the
+        // swapchain goes away) and only then destroyed.
+        struct RetiredFg
+        {
+            std::unique_ptr<FrameGen::FgSwapchain> fg;
+            uint32_t retiredAtPresent = 0;
+        };
+        std::vector<RetiredFg> fgRetired;
+        // an engine being built off the present thread. Opening a context
+        // can take seconds (a new backend compiles its pipelines), which used
+        // to freeze the game and the overlay; presents pass through until it
+        // is ready. The destructor joins, so teardown never races the build.
+        struct FgBuild
+        {
+            std::thread thread;
+            std::atomic<bool> done{false};
+            std::unique_ptr<FrameGen::FgSwapchain> result;
+            std::string error;
+            FrameGen::FgProfile profile;
+            ~FgBuild()
+            {
+                if (thread.joinable())
+                    thread.join();
+            }
+        };
+        std::unique_ptr<FgBuild> fgBuild;
         // profile the live engine was created with
         FrameGen::FgProfile fgProfile;
         // profile the swapchain image pool was created for; a pool built for
@@ -162,6 +193,11 @@ namespace VKIntox
         // FG wanted vsync but the swapchain predates it: asked the app once
         // to recreate (SUBOPTIMAL) so the create hook can switch it to FIFO
         bool fgRecreateRequested = false;
+        uint32_t fgRecreateRequestedAt = 0;
+        // the create hook prepared this swapchain to host FG
+        bool fgCapable = false;
+        // a recreation can switch it to FIFO (the app's mode list allows it)
+        bool fgFifoReachable = true;
 
         bool destroy();
         void reloadEffects(Config* config);

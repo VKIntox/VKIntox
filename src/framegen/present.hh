@@ -14,6 +14,9 @@
 #include <string>
 #include <array>
 #include <thread>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <vector>
 
 #include <vulkan/vulkan.h>
@@ -42,6 +45,11 @@ namespace VKIntox
             // package is available.
             std::string dllPath;
         };
+
+        // Highest multiplier the live swapchain's image pool can deliver, or 0
+        // before frame generation has presented. The pool is fixed for the
+        // game session, so x3/x4 need FG switched on before the game starts.
+        uint32_t sessionMultiplierCap();
 
         // True for present modes that show every queued image in order, which
         // is what lets the presentation engine pace the inserted frames.
@@ -101,6 +109,11 @@ namespace VKIntox
                 return index < m_frameSourceImages.size() ? m_frameSourceImages[index] : VK_NULL_HANDLE;
             }
 
+            // Issues every queued paced present now. Called before this
+            // engine is retired, so its frames never interleave with presents
+            // from the next one.
+            void drainPresents() noexcept { flushPaced(); }
+
             bool warmupFailed() const { return m_warmupFailed.load(); }
             bool hostLost() const;
 
@@ -130,6 +143,55 @@ namespace VKIntox
             };
 
             void destroy() noexcept;
+
+            // Paced presentation. The game's present only records and
+            // submits; generated frames and the real one are handed to this
+            // thread with target times spread over one real-frame interval,
+            // and it presents them on the layer's own queue. Presenting them
+            // back to back let the compositor keep only the last (real) one,
+            // so the counter rose while the screen looked exactly the same.
+            struct PacedPresent
+            {
+                VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+                uint32_t imageIndex = 0;
+                VkSemaphore wait = VK_NULL_HANDLE;
+                // slot position, measured from when the batch's first frame
+                // is ready on the GPU (not from when the game submitted it)
+                std::chrono::steady_clock::duration offset{};
+                std::chrono::steady_clock::duration step{};
+                // m_syncSemaphore value that means the frame is rendered
+                uint64_t readyValue = 0;
+                uint64_t batch = 0;
+                // the app's present chain, carried by the real frame only
+                bool hasPresentId = false;
+                uint64_t presentId = 0;
+                bool hasPresentId2 = false;
+                uint64_t presentId2 = 0;
+                VkFence presentFence = VK_NULL_HANDLE;
+                bool hasPresentMode = false;
+                VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+            };
+            void presenterLoop();
+            void stopPresenter() noexcept;
+            // blocks until every queued paced present has been issued, so a
+            // present from the game thread can never overtake them
+            void flushPaced() noexcept;
+            bool waitReady(uint64_t value) const;
+            // FG GPU work goes to the device's FG work queue (the game's queue
+            // when there is none), so waits on the generator never hold the game
+            VkResult submitWork(uint32_t count, const VkSubmitInfo* submits, VkFence fence);
+            std::thread m_presenter;
+            std::mutex m_pacedMutex;
+            std::condition_variable m_pacedCv;
+            std::condition_variable m_pacedDoneCv;
+            std::deque<PacedPresent> m_paced;
+            bool m_presenterStop = false;
+            bool m_presenterBusy = false;
+            bool m_flushPaced = false;
+            uint64_t m_pacedBatch = 0;
+            std::atomic<int> m_pacedError{VK_SUCCESS};
+            VkQueue m_presenterQueue = VK_NULL_HANDLE;
+            bool m_loggedPresentMode = false;
             bool createEngineObjects(LogicalDevice* logicalDevice, LogicalSwapchain* swapchain, const FgProfile& profile);
             bool startWarmup(LogicalDevice* logicalDevice);
 
@@ -158,36 +220,33 @@ namespace VKIntox
             // frames to pass through after an acquire failed, so the display
             // can hand images back before the next attempt
             uint32_t m_probeCooldown = 0;
-            // measures the application's own cadence. generation is a ceiling,
-            // not a divisor: the target rises only while the app's gap stays
-            // where it was, and falls back when a raise costs the app a slot.
+            uint32_t m_shortBatches = 0;
+            std::chrono::steady_clock::time_point m_lastShortLog{};
+            // last real present and the gap before it; the gap spaces the
+            // commits when the swapchain could not be made FIFO
             std::chrono::steady_clock::time_point m_lastPresentTime{};
             uint64_t m_passIntervalUs = 0;
-            uint64_t m_appIntervalUs = 0;
-            uint64_t m_refreshIntervalUs = 0;
-            // recent free-running gaps; a median keeps a duplicate or a
-            // swapchain-recreation frame from becoming the cadence estimate
-            std::array<uint64_t, 16> m_freeGaps{};
-            uint32_t m_freeGapCount = 0;
-            uint32_t m_freeGapNext = 0;
-            uint64_t m_expectedGapUs = 0;
+            // real presents passed through after creation before generating
             uint32_t m_warmupFrames = 20;
-            uint32_t m_insertTarget = 1;
-            uint32_t m_prevInsertTarget = 0;
-            uint32_t m_lastInsertCount = 0;
-            uint32_t m_goodFrames = 0;
-            uint32_t m_releaseFrames = 0;
-            // a raised target is on trial for a few presents: FIFO absorbs the
-            // extra frame briefly before pushing back, so one fast gap proves
-            // nothing
-            uint32_t m_checkFrames = 0;
-            uint32_t m_checkSlowFrames = 0;
-            uint64_t m_checkSlowGapUs = 0;
-            bool m_targetLatched = false;
-            // after a raise fails, leave the queue time to drain and the app
-            // time to settle before asking for another frame
-            std::chrono::steady_clock::time_point m_holdUntil{};
-            std::chrono::steady_clock::time_point m_lastReleaseProbe{};
+
+            // Fill-to-target pacing. The game's own frame cost is the time it
+            // spends outside our present call, so waiting on vsync for the
+            // generated frames never reads as the game being slower and the
+            // insert rate cannot spiral. Inserts per real frame are the
+            // fractional (target / game fps - 1), carried as a credit, so
+            // 165 fps on a 200 Hz display gets ~35 generated frames a second
+            // instead of halving the game to 100.
+            std::chrono::steady_clock::time_point m_lastPresentReturn{};
+            double m_gameFrameUs = 0.0;
+            // display refresh learned from the output rate while the
+            // presentation engine is pushing back (acquire or present blocks)
+            double m_refreshFps = 0.0;
+            std::chrono::steady_clock::time_point m_rateWindowStart{};
+            uint32_t m_rateWindowOutputs = 0;
+            uint32_t m_rateWindowBlocked = 0;
+            uint32_t m_rateWindowFrames = 0;
+            std::chrono::steady_clock::time_point m_lastBatchStart{};
+            std::chrono::steady_clock::time_point m_nextRefreshProbe{};
 
             // caller-owned exchange images, exported to the host
             VkImage m_sourceImages[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -199,7 +258,7 @@ namespace VKIntox
             std::vector<SyncPass> m_syncPasses;
 
             std::shared_ptr<LossReleaseState> m_lossState;
-            std::unique_ptr<EngineInstance> m_engineInstance;
+            std::shared_ptr<EngineInstance> m_engineInstance;
             std::unique_ptr<EngineContext> m_engineContext;
         };
     } // namespace FrameGen

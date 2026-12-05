@@ -1,6 +1,7 @@
 #include "render/swapchain/logical_swapchain.hh"
 
 #include "layer/hud_protection.hh"
+#include "overlay/shell/imgui_overlay.hh"
 #include "render/device/vk_handle.hh"
 #include "util/util.hh"
 
@@ -28,6 +29,8 @@ namespace VKIntox
 
             // the engine imports this swapchain's exchange images; close it
             // only after the queue is idle, never before
+            fgBuild.reset();
+            fgRetired.clear();
             fg.reset();
 
             // destroy the pool before the effects: that frees this swapchain's
@@ -115,6 +118,11 @@ namespace VKIntox
 
             Logger::debug("after DestroySemaphore/Fence");
 
+            // the overlay caches framebuffers by view handle (including the
+            // replay targets frame generation stamps onto); drop them first
+            if (logicalDevice->imguiOverlay)
+                logicalDevice->imguiOverlay->releaseImageViews(imageViews);
+
             // Destroy image views for overlay
             for (auto& view : imageViews)
             {
@@ -127,6 +135,8 @@ namespace VKIntox
         }
         else
         {
+            fgBuild.reset();
+            fgRetired.clear();
             fg.reset();
         }
         return true;

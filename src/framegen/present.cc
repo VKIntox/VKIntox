@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -309,54 +310,63 @@ namespace VKIntox::FrameGen
                 + (profile.enabled ? "true" : "false")
                 + ", multiplier=" + std::to_string(profile.multiplier) + ")";
         });
-        if (!profile.enabled || profile.multiplier < 2
-            || !engineAvailable() || !deviceSupportsFgExtensions(logicalDevice))
+        if (!engineAvailable() || !deviceSupportsFgExtensions(logicalDevice))
             return false;
 
-        info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-
+        // Every swapchain is made able to host FG, whether or not it is on
+        // right now, so switching it on later never needs a recreation for
+        // the usage bit.
         VkSurfaceCapabilitiesKHR caps{};
         if (logicalDevice->vki.GetPhysicalDeviceSurfaceCapabilitiesKHR)
             logicalDevice->vki.GetPhysicalDeviceSurfaceCapabilitiesKHR(
                 logicalDevice->physicalDevice, info.surface, &caps);
-        info.minImageCount += 4;
-        info.minImageCount = std::min<uint32_t>({info.minImageCount, 8u,
-                                                 caps.maxImageCount == 0 ? 999u : caps.maxImageCount});
-        Logger::info("FG: swapchain image pool grown to " + std::to_string(info.minImageCount)
-                     + " for live frame generation");
+        if (caps.supportedUsageFlags != 0
+            && !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+            return false;
+        info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-        // Generated frames are only ever seen when the presentation engine
-        // shows every queued image: under MAILBOX the real frame replaces the
-        // generated one in the queue, under IMMEDIATE they tear into one
-        // scanout. Both count as presented, so the fps pill rose while motion
-        // stayed exactly as smooth as before. FIFO is always supported.
-        if (profile.enabled && profile.forceVsync && !presentModeQueuesEveryFrame(info.presentMode))
+        // The image count is decided once per game session and never changes
+        // after that. Growing the pool when FG was switched on (and shrinking
+        // it when switched off) changed the count on every toggle, and some
+        // engines (Rosemary/Roblox among them) rebuild their per-image state
+        // on a count change without waiting for the GPU: the next frame ran
+        // freed command buffers (NVRM Xid 13) and the device was lost.
+        // Resizes, which keep the count, never did that; MAKO's own layer has
+        // the same compatibility mode. FG on at launch reserves room for x4 (+5, capped at 8 images);
+        // switched on later it works with the app's own pool, which on a
+        // three-image swapchain fits one generated frame per real one.
+        static std::atomic<int> sessionExtraImages{-1};
+        int extra = sessionExtraImages.load();
+        if (extra < 0)
         {
-            // with VK_EXT_swapchain_maintenance1 the app lists the modes it
-            // may switch between; FIFO must be one of them to be valid here
-            bool fifoAllowed = true;
-            for (auto* next = static_cast<const VkBaseInStructure*>(info.pNext); next; next = next->pNext)
-            {
-                if (next->sType != VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT)
-                    continue;
-                const auto* modes = reinterpret_cast<const VkSwapchainPresentModesCreateInfoEXT*>(next);
-                fifoAllowed = false;
-                for (uint32_t i = 0; i < modes->presentModeCount; ++i)
-                    fifoAllowed |= modes->pPresentModes[i] == VK_PRESENT_MODE_FIFO_KHR;
-            }
-            if (fifoAllowed)
-            {
-                Logger::info("FG: present mode " + std::to_string(info.presentMode)
-                             + " -> FIFO so generated frames reach the display");
-                info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-            }
-            else
-            {
-                Logger::warn("FG: the app's present mode list excludes FIFO; generated frames "
-                             "fall back to CPU pacing and may be dropped by the compositor");
-            }
+            // +5: with paced presents the previous batch still holds images
+            // when the next one acquires, and +4 left x4 short every frame
+            int decided = profile.enabled && profile.multiplier >= 2 ? 5 : 0;
+            sessionExtraImages.compare_exchange_strong(extra, decided);
+            extra = sessionExtraImages.load();
+            Logger::info("FG: " + std::to_string(extra) + " extra swapchain images reserved for this session"
+                         + (extra ? "" : " (switch FG on before launch for x3/x4)"));
         }
+        if (extra > 0)
+        {
+            info.minImageCount += static_cast<uint32_t>(extra);
+            info.minImageCount = std::min<uint32_t>({info.minImageCount, 8u,
+                                                     caps.maxImageCount == 0 ? 999u : caps.maxImageCount});
+        }
+
+        // The app's own present mode is kept: FG no longer forces vsync, so
+        // output is not capped at the display refresh.
         return true;
+    }
+
+    namespace
+    {
+        std::atomic<uint32_t> multiplierCap{0};
+    }
+
+    uint32_t sessionMultiplierCap()
+    {
+        return multiplierCap.load(std::memory_order_relaxed);
     }
 
     bool presentModeQueuesEveryFrame(VkPresentModeKHR mode)
@@ -401,11 +411,13 @@ namespace VKIntox::FrameGen
           m_fifo(presentModeQueuesEveryFrame(swapchain->presentMode))
     {
         Logger::info(std::string("FG: pacing by ") + (m_fifo ? "vsync (FIFO)" : "CPU sleep (non-FIFO swapchain)"));
-        m_lastReleaseProbe = std::chrono::steady_clock::now();
         try
         {
             if (!createEngineObjects(logicalDevice, swapchain, profile))
                 throw std::runtime_error("FG engine objects failed to initialize");
+            m_presenterQueue = logicalDevice->fgPresentQueue;
+            if (m_presenterQueue != VK_NULL_HANDLE)
+                m_presenter = std::thread([this] { presenterLoop(); });
         }
         catch (...)
         {
@@ -419,7 +431,9 @@ namespace VKIntox::FrameGen
         Logger::info("FG: engine instance on '" + logicalDevice->gpuName + "'");
         try
         {
-            m_engineInstance = std::make_unique<EngineInstance>(
+            // shared per device: multiplier, flow scale and performance mode
+            // only reopen the context, never respawn the host
+            m_engineInstance = sharedEngineInstance(
                 logicalDevice, profile.halfPrecision, profile.dllPath);
         }
         catch (const std::exception& e)
@@ -603,7 +617,7 @@ namespace VKIntox::FrameGen
             uint32_t flow = profile.flowScale >= 0.75f ? 1u
                 : profile.flowScale >= 0.375f ? 2u : 4u;
             m_engineContext = std::make_unique<EngineContext>(
-                *m_engineInstance, descriptors,
+                m_engineInstance, descriptors,
                 m_extent.width, m_extent.height,
                 highPrecision, flow, profile.performanceMode);
         }
@@ -730,7 +744,7 @@ namespace VKIntox::FrameGen
         submit.pCommandBuffers = &command;
         submit.signalSemaphoreCount = 1;
         submit.pSignalSemaphores = &signal;
-        if (submitToQueue(logicalDevice, logicalDevice->queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS)
+        if (submitWork(1, &submit, VK_NULL_HANDLE) != VK_SUCCESS)
         {
             m_warmupFailed.store(true, std::memory_order_release);
             return false;
@@ -742,8 +756,18 @@ namespace VKIntox::FrameGen
                 try
                 {
                     bool complete = !m_stopWarmup.load(std::memory_order_acquire)
-                        && !hostLost() && m_engineContext->scheduleFrames()
-                        && m_engineContext->waitForIdle(2'000'000'000ull);
+                        && !hostLost() && m_engineContext->scheduleFrames();
+                    // poll in short slices: every engine call shares one lock
+                    // across all swapchains, and a single 2 s wait held it
+                    // against every other present and teardown
+                    bool idle = false;
+                    for (int slice = 0; complete && !idle && slice < 40; ++slice)
+                    {
+                        if (m_stopWarmup.load(std::memory_order_acquire) || hostLost())
+                            break;
+                        idle = m_engineContext->waitForIdle(50'000'000ull);
+                    }
+                    complete = complete && idle;
                     if (complete && !m_stopWarmup.load(std::memory_order_acquire))
                     {
                         m_syncValue = 1 + m_multiplier - 1;
@@ -781,6 +805,51 @@ namespace VKIntox::FrameGen
                                   bool replayOverlay,
                                   const VkPresentInfoKHR* originalPresentInfo)
     {
+        // stamps when control goes back to the game, on every return path,
+        // so the next present can tell the game's own frame cost apart from
+        // the time spent here waiting on vsync
+        uint32_t batchInserts = 0;
+        uint64_t acquireBlockedUs = 0;
+        struct ReturnStamp
+        {
+            FgSwapchain* self;
+            const uint32_t* inserts;
+            const uint64_t* blockedUs;
+            ~ReturnStamp()
+            {
+                const auto now = std::chrono::steady_clock::now();
+                self->m_lastPresentReturn = now;
+                // Learn the refresh from the output rate during windows where
+                // vsync pushed back on most batches; under FIFO the output can
+                // never exceed it, so a higher rate seen any time raises it.
+                if (self->m_rateWindowStart.time_since_epoch().count() == 0)
+                    self->m_rateWindowStart = now;
+                self->m_rateWindowOutputs += 1 + *inserts;
+                self->m_rateWindowFrames += 1;
+                if (*blockedUs > 1000)
+                    self->m_rateWindowBlocked += 1;
+                const double seconds = std::chrono::duration<double>(now - self->m_rateWindowStart).count();
+                if (seconds >= 1.0)
+                {
+                    const double rate = self->m_rateWindowOutputs / seconds;
+                    // FIFO can never output more than the refresh, so the
+                    // highest rate seen while it pushed back is the refresh;
+                    // an average let one slow window pin it low for good
+                    if (self->m_fifo && self->m_rateWindowBlocked * 2 > self->m_rateWindowFrames
+                        && rate > self->m_refreshFps && rate < 1000.0)
+                        self->m_refreshFps = rate;
+                    Logger::debug("FG: rate out=" + std::to_string(static_cast<int>(rate))
+                        + " refresh=" + std::to_string(static_cast<int>(self->m_refreshFps))
+                        + " game=" + std::to_string(self->m_gameFrameUs > 0 ? static_cast<int>(1e6 / self->m_gameFrameUs) : 0)
+                        + " blocked=" + std::to_string(self->m_rateWindowBlocked) + "/" + std::to_string(self->m_rateWindowFrames));
+                    self->m_rateWindowStart = now;
+                    self->m_rateWindowOutputs = 0;
+                    self->m_rateWindowFrames = 0;
+                    self->m_rateWindowBlocked = 0;
+                }
+            }
+        } returnStamp{this, &batchInserts, &acquireBlockedUs};
+
         // Presents must wait the composited semaphore, never the application's
         // original list: the layer's effect submit already consumed those.
         VkPresentInfoKHR fallback = *originalPresentInfo;
@@ -795,6 +864,7 @@ namespace VKIntox::FrameGen
             fallback.pWaitSemaphores = nullptr;
         }
         const auto presentComposited = [&]() -> VkResult {
+            flushPaced();
             return presentToQueue(logicalDevice, queue, &fallback);
         };
         if (!m_ready.load())
@@ -821,6 +891,7 @@ namespace VKIntox::FrameGen
         // timeline value. Every post-upload fallback waits on that fresh
         // signal instead of reusing the already-consumed composited semaphore.
         const auto presentAfterUpload = [&]() -> VkResult {
+            flushPaced();
             VkPresentInfoKHR info = fallback;
             info.waitSemaphoreCount = 1;
             info.pWaitSemaphores = &pass.presentSemaphore;
@@ -830,11 +901,14 @@ namespace VKIntox::FrameGen
         const uint32_t external = externalQueueFamily();
         const VkPipelineStageFlags transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
 
-        // Adaptive insertion. The multiplier is a ceiling, never a divisor of
-        // the game's rate: a generated frame may only take a display slot the
-        // application is not already using. The target starts at one, every
-        // raise is validated against the application's own gap, and a failed
-        // raise reveals the display interval so later decisions need no trial.
+        // Fixed multiplier, as Lossless Scaling and MAKO's own fixed mode do:
+        // every real frame is followed by multiplier-1 generated ones, and
+        // FIFO paces the lot. When the game could run faster than
+        // refresh/multiplier, vsync caps it there and the display still gets
+        // every refresh. The previous adaptive policy only inserted a frame
+        // when the game alone stayed below refresh/(inserts+1) and backed off
+        // on any slowdown, so on a 200 Hz display x2 did nothing above
+        // 100 fps and x4 nothing above 50: frame generation that never ran.
         const auto presentNow = std::chrono::steady_clock::now();
         uint64_t presentGapUs = 0;
         if (m_lastPresentTime.time_since_epoch().count() != 0)
@@ -843,239 +917,126 @@ namespace VKIntox::FrameGen
                 presentNow - m_lastPresentTime).count());
         }
         m_lastPresentTime = presentNow;
-        const uint32_t previousInserts = m_lastInsertCount;
-        m_lastInsertCount = 0;
-
-        const uint32_t insertCap = generatedCount;
-        const bool warming = m_warmupFrames > 0;
-        if (warming)
-            --m_warmupFrames;
+        if (presentGapUs >= 2000 && presentGapUs <= 150000)
+            m_passIntervalUs = presentGapUs;
+        if (m_lastPresentReturn.time_since_epoch().count() != 0)
+        {
+            const double workUs = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
+                presentNow - m_lastPresentReturn).count());
+            if (workUs > 100.0 && workUs < 150000.0)
+                m_gameFrameUs = m_gameFrameUs > 0.0 ? m_gameFrameUs * 0.9 + workUs * 0.1 : workUs;
+        }
 
         if (presentGapUs > 150000)
         {
             // the surface was hidden or the app paused: the host history is
             // from another era, so restart it instead of interpolating across
             m_firstSourceUpload = true;
-            m_appIntervalUs = 0;
-            m_passIntervalUs = 0;
-            m_refreshIntervalUs = 0;
-            m_freeGapCount = 0;
-            m_freeGapNext = 0;
-            m_expectedGapUs = 0;
-            m_insertTarget = 1;
-            m_prevInsertTarget = 0;
-            m_lastInsertCount = 0;
-            m_goodFrames = 0;
-            m_releaseFrames = 0;
-            m_probeCooldown = 0;
-            m_checkFrames = 0;
-            m_checkSlowFrames = 0;
-            m_checkSlowGapUs = 0;
-            m_targetLatched = false;
-            m_holdUntil = {};
-        }
-        else
-        {
-            // the warmup presents nothing, so they are the cleanest samples of
-            // what the app can do on its own
-            if (presentGapUs >= 2000 && presentGapUs <= 150000 && previousInserts == 0)
-            {
-                // free-running cadence: median of the recent free gaps, so one
-                // duplicate or recreation frame cannot poison the estimate
-                m_freeGaps[m_freeGapNext] = presentGapUs;
-                m_freeGapNext = (m_freeGapNext + 1) % static_cast<uint32_t>(m_freeGaps.size());
-                if (m_freeGapCount < m_freeGaps.size())
-                    ++m_freeGapCount;
-                std::array<uint64_t, 16> sortedGaps = m_freeGaps;
-                std::sort(sortedGaps.begin(), sortedGaps.begin() + m_freeGapCount);
-                const uint64_t medianGap = m_freeGapCount >= 3
-                    ? sortedGaps[m_freeGapCount / 2] : sortedGaps[0];
-                m_appIntervalUs = medianGap;
-                m_passIntervalUs = m_appIntervalUs;
-
-                // the app itself slowed down while nothing was inserted: the
-                // display has room again, no probe needed
-                if (!warming && m_refreshIntervalUs > 0 && insertCap > 0 && m_checkFrames == 0)
-                {
-                    uint32_t fits = static_cast<uint32_t>(m_appIntervalUs / m_refreshIntervalUs);
-                    fits = fits > 0 ? fits - 1 : 0;
-                    fits = std::min(fits, insertCap);
-                    if (fits > m_insertTarget)
-                    {
-                        m_insertTarget = fits;
-                        m_expectedGapUs = presentGapUs;
-                        m_goodFrames = 0;
-                        m_targetLatched = false;
-                        Logger::debug("FG: app slowed, target=x" + std::to_string(m_insertTarget + 1));
-                    }
-                }
-            }
-
-            if (warming)
-            {
-                // still sampling; the first raise is armed when this ends
-            }
-            else if (m_checkFrames > 0)
-            {
-                // the raise is on trial. count the presents that took longer
-                // than the cadence that justified it and decide on the whole
-                // window, so queue slack cannot hide a frame the app needed.
-                if (previousInserts == m_prevInsertTarget + 1 && presentGapUs >= 2000)
-                {
-                    if (presentGapUs > m_expectedGapUs + 1500)
-                    {
-                        ++m_checkSlowFrames;
-                        m_checkSlowGapUs += presentGapUs;
-                    }
-                    if (--m_checkFrames == 0)
-                    {
-                        if (m_checkSlowFrames >= 3)
-                        {
-                            const uint64_t refresh = (m_checkSlowGapUs / m_checkSlowFrames)
-                                / (m_prevInsertTarget + 2);
-                            const bool plausible = refresh >= 3000 && refresh <= 40000
-                                && (m_refreshIntervalUs == 0
-                                    || (refresh * 100 > m_refreshIntervalUs * 70
-                                        && refresh * 100 < m_refreshIntervalUs * 130));
-                            if (plausible)
-                                m_refreshIntervalUs = m_refreshIntervalUs == 0 ? refresh
-                                    : (m_refreshIntervalUs * 3 + refresh) / 4;
-                            m_insertTarget = m_prevInsertTarget;
-                            m_targetLatched = true;
-                            m_holdUntil = presentNow + std::chrono::seconds(5);
-                            Logger::debug("FG: insert target does not fit, back to x"
-                                + std::to_string(m_insertTarget + 1)
-                                + " slow=" + std::to_string(m_checkSlowFrames)
-                                + " gap=" + std::to_string(m_checkSlowGapUs / m_checkSlowFrames)
-                                + " refresh=" + std::to_string(m_refreshIntervalUs));
-                        }
-                        else
-                        {
-                            m_targetLatched = false;
-                        }
-                        m_checkSlowFrames = 0;
-                        m_checkSlowGapUs = 0;
-                        m_goodFrames = 0;
-                    }
-                }
-            }
-            else if (previousInserts > 0 && presentGapUs >= 2000)
-            {
-                const uint64_t batchUs = m_refreshIntervalUs > 0
-                    ? static_cast<uint64_t>(previousInserts + 1) * m_refreshIntervalUs : 0;
-                if (!m_targetLatched && batchUs > 0 && presentGapUs > batchUs + batchUs / 8)
-                {
-                    // the app is now slower than the batch: it has room for
-                    // more generated frames
-                    m_appIntervalUs = (m_appIntervalUs * 3 + presentGapUs) / 4;
-                    m_expectedGapUs = presentGapUs;
-                    if (m_refreshIntervalUs > 0)
-                    {
-                        uint32_t fits = static_cast<uint32_t>(m_appIntervalUs / m_refreshIntervalUs);
-                        fits = fits > 0 ? fits - 1 : 0;
-                        fits = std::min(fits, insertCap);
-                        if (fits > m_insertTarget)
-                        {
-                            m_insertTarget = fits;
-                            m_goodFrames = 0;
-                        }
-                    }
-                }
-                else if (presentGapUs <= m_expectedGapUs + 1500)
-                {
-                    ++m_goodFrames;
-                }
-                else
-                {
-                    m_goodFrames = 0;
-                }
-            }
-
-            if (m_checkFrames == 0 && !m_targetLatched && m_insertTarget < insertCap
-                && m_goodFrames >= 30 && presentGapUs >= 2000)
-            {
-                bool room = true;
-                if (m_refreshIntervalUs > 0 && m_appIntervalUs > 0)
-                {
-                    uint32_t fits = static_cast<uint32_t>(m_appIntervalUs / m_refreshIntervalUs);
-                    fits = fits > 0 ? fits - 1 : 0;
-                    fits = std::min(fits, insertCap);
-                    room = fits > m_insertTarget;
-                }
-                if (room)
-                {
-                    m_prevInsertTarget = m_insertTarget;
-                    m_expectedGapUs = presentGapUs;
-                    ++m_insertTarget;
-                    m_checkFrames = 24;
-                    m_checkSlowFrames = 0;
-                    m_checkSlowGapUs = 0;
-                    m_goodFrames = 0;
-                    Logger::debug("FG: raising insert target to x" + std::to_string(m_insertTarget + 1));
-                }
-                else
-                {
-                    m_goodFrames = 0;
-                }
-            }
-
-            // a faster app cannot show up while we are pacing it, so every few
-            // seconds present two free-running frames and re-learn its cadence
-            if (m_releaseFrames > 0)
-            {
-                if (--m_releaseFrames == 0 && m_appIntervalUs > 0 && m_refreshIntervalUs > 0)
-                {
-                    const uint64_t freeGap = std::max(m_appIntervalUs, m_refreshIntervalUs);
-                    uint32_t fits = static_cast<uint32_t>(freeGap / m_refreshIntervalUs);
-                    fits = fits > 0 ? fits - 1 : 0;
-                    fits = std::min(fits, insertCap);
-                    if (fits != m_insertTarget)
-                    {
-                        m_insertTarget = fits;
-                        m_checkFrames = 0;
-                        m_targetLatched = false;
-                        m_goodFrames = 0;
-                    }
-                    m_expectedGapUs = freeGap;
-                }
-            }
-            else if (m_checkFrames == 0 && m_insertTarget > 0 && m_refreshIntervalUs > 0
-                && (presentNow - m_lastReleaseProbe > std::chrono::seconds(12)
-                    || (m_targetLatched && m_holdUntil.time_since_epoch().count() != 0
-                        && presentNow >= m_holdUntil)))
-            {
-                m_lastReleaseProbe = presentNow;
-                m_holdUntil = {};
-                m_freeGapCount = 0;
-                m_freeGapNext = 0;
-                m_releaseFrames = 2;
-            }
-        }
-
-        if (warming && m_warmupFrames == 0)
-        {
-            // first generated frame is a raise from zero: validate it next time
-            m_expectedGapUs = m_appIntervalUs;
-            m_prevInsertTarget = 0;
-            m_insertTarget = 1;
-            m_checkFrames = m_appIntervalUs > 0 ? 24 : 0;
-            m_checkSlowFrames = 0;
-            m_checkSlowGapUs = 0;
         }
         if (m_warmupFrames > 0)
         {
-            // skipped frames never reach the host, so the next insertion must
-            // not interpolate against a stale source
+            // let the swapchain settle after creation; skipped frames never
+            // reach the host, so the next upload restarts its history
+            --m_warmupFrames;
             m_firstSourceUpload = true;
             return presentComposited();
         }
 
-        const uint32_t wanted = m_releaseFrames > 0 ? 0 : m_insertTarget;
-        if (wanted == 0 || hostLost() || !m_engineContext->waitForIdle(0))
+        // A first upload fills both sources with the same frame, so anything
+        // generated from it is a duplicate of the real frame: presenting that
+        // is a visible hitch, not an extra step of motion. It only seeds the
+        // model's history.
+        // Exactly the chosen multiplier: every real frame gets multiplier-1
+        // generated frames, with no target, cap or back-off.
+        uint32_t wanted = generatedCount;
+        if (m_firstSourceUpload)
+            wanted = 0;
+        wanted = std::min<uint32_t>(wanted, generatedCount);
+        // Every slot is held before anything is presented, while the app
+        // holds its own image and the display at least one more, so a batch
+        // larger than imageCount - 2 waits on an image that is only released
+        // after those presents: it sat out the acquire timeout every frame
+        // (x3 on a three-image swapchain ran at 13 fps). The session's image
+        // count is fixed, so the multiplier is capped to what fits.
+        const uint32_t poolFits = swapchain->imageCount > 2 ? swapchain->imageCount - 2 : 0;
+        wanted = std::min<uint32_t>(wanted, poolFits);
+        multiplierCap.store(poolFits + 1, std::memory_order_relaxed);
+        // No "generator still busy" bail-out: it skipped the frame and also
+        // threw the history away, so the next frame could only reseed it and
+        // a busy generator lost two frames per miss (about 30 generated fps
+        // with the game at 120). The upload waits for the previous batch on
+        // the GPU timeline and scheduling waits for the host, which is the
+        // right backpressure.
+        if (hostLost())
         {
             m_firstSourceUpload = true;
             return presentComposited();
         }
+
+        // Acquire the slots for the generated frames before asking the host
+        // for them, so the batch asks for exactly the frames that will be
+        // shown (evenly spaced timestamps for that count).
+        std::vector<uint32_t> acquired;
+        acquired.reserve(wanted);
+        if (wanted > 0)
+        {
+            if (m_probeCooldown > 0)
+            {
+                --m_probeCooldown;
+            }
+            else
+            {
+                // One budget for the whole batch, about half a real frame
+                // (4-12 ms). Every acquire used to wait up to 30 ms on its
+                // own: when the pool ran short at x3/x4 that stalled the game
+                // thread for whole frames (the lag spikes). Short of images,
+                // the batch now carries fewer generated frames instead.
+                const uint64_t budgetUs = m_fifo ? 150'000ull
+                    : std::clamp<uint64_t>(m_passIntervalUs / 2, 4'000ull, 12'000ull);
+                const auto acquireDeadline = std::chrono::steady_clock::now() + std::chrono::microseconds(budgetUs);
+                for (uint32_t j = 0; j < wanted; ++j)
+                {
+                    VkSemaphore acquire = pass.innerSyncPasses[j].acquireSemaphore;
+                    uint32_t acquiredIndex = 0;
+                    const auto acquireStart = std::chrono::steady_clock::now();
+                    const uint64_t acquireTimeout = acquireStart >= acquireDeadline ? 0ull
+                        : static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              acquireDeadline - acquireStart).count());
+                    VkResult acquireResult = logicalDevice->vkd.AcquireNextImageKHR(
+                        logicalDevice->device, swapchain->handle,
+                        acquireTimeout, acquire, VK_NULL_HANDLE, &acquiredIndex);
+                    acquireBlockedUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - acquireStart).count());
+                    if (acquireResult == VK_SUCCESS || acquireResult == VK_SUBOPTIMAL_KHR)
+                    {
+                        acquired.push_back(acquiredIndex);
+                        continue;
+                    }
+                    if (acquireResult == VK_TIMEOUT || acquireResult == VK_NOT_READY)
+                        break;
+                    Logger::err("FG: inner acquire failed (" + std::to_string(acquireResult) + ")");
+                    if (acquireResult == VK_ERROR_DEVICE_LOST)
+                        m_ready.store(false, std::memory_order_release);
+                    break;
+                }
+                if (acquired.size() < wanted)
+                {
+                    ++m_shortBatches;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - m_lastShortLog > std::chrono::seconds(5))
+                    {
+                        Logger::info("FG: swapchain images ran short on " + std::to_string(m_shortBatches)
+                                     + " batches (last got " + std::to_string(acquired.size()) + "/"
+                                     + std::to_string(wanted) + ", pool " + std::to_string(swapchain->imageCount) + ")");
+                        m_lastShortLog = now;
+                        m_shortBatches = 0;
+                    }
+                }
+                if (acquired.empty())
+                    m_probeCooldown = 2;
+            }
+        }
+        const uint32_t insertCount = static_cast<uint32_t>(acquired.size());
 
         // upload the composited frame into this batch's source image: acquire
         // it from the external host, copy, release back in GENERAL
@@ -1085,7 +1046,13 @@ namespace VKIntox::FrameGen
         beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VkResult vr = logicalDevice->vkd.BeginCommandBuffer(uploadCmd, &beginInfo);
         if (vr != VK_SUCCESS)
+        {
+            // acquired slots cannot be handed back without a present; the
+            // engine is retired so the app's recreation reclaims them
+            if (insertCount > 0)
+                m_ready.store(false, std::memory_order_release);
             return presentComposited();
+        }
 
         VkImageMemoryBarrier uploadBarriers[3] = {};
         uint32_t uploadBarrierCount = 0;
@@ -1147,6 +1114,7 @@ namespace VKIntox::FrameGen
                       + " source=" + std::to_string(m_sourceIndex)
                       + " trigger=" + std::to_string(appSignal)
                       + " previous=" + std::to_string(m_syncValue)
+                      + " inserts=" + std::to_string(insertCount)
                       + " wait=" + waitText
                       + (m_firstSourceUpload ? " first" : ""));
 
@@ -1189,79 +1157,23 @@ namespace VKIntox::FrameGen
         submitInfo.pCommandBuffers = &uploadCmd;
         submitInfo.signalSemaphoreCount = 2;
         submitInfo.pSignalSemaphores = signalSemaphores;
-        vr = submitToQueue(logicalDevice, logicalDevice->queue, 1, &submitInfo, VK_NULL_HANDLE);
+        vr = submitWork(1, &submitInfo, VK_NULL_HANDLE);
         if (vr != VK_SUCCESS)
         {
             Logger::err("FG: upload submit failed (" + std::to_string(vr) + ")");
+            if (insertCount > 0)
+                m_ready.store(false, std::memory_order_release);
             return presentComposited();
         }
-        if (hostLost() || !m_engineContext->scheduleFrames())
-        {
-            Logger::err("FG: host unavailable; frame generation stops until its settings change");
-            m_ready.store(false, std::memory_order_release);
-            return presentAfterUpload();
-        }
-        Logger::debug("FG: batch scheduled after host idle");
-
-        // Acquire only after the host accepted the batch. A host failure can
-        // therefore never strand swapchain images before their copies exist.
-        if (hostLost())
-        {
-            m_ready.store(false, std::memory_order_release);
-            return presentAfterUpload();
-        }
-        std::vector<uint32_t> acquired;
-        acquired.reserve(wanted);
-        if (m_probeCooldown > 0)
-        {
-            --m_probeCooldown;
-        }
-        else
-        {
-            for (uint32_t j = 0; j < wanted; ++j)
-            {
-                VkSemaphore acquire = pass.innerSyncPasses[j].acquireSemaphore;
-                uint32_t acquiredIndex = 0;
-                VkResult acquireResult = logicalDevice->vkd.AcquireNextImageKHR(
-                    logicalDevice->device, swapchain->handle,
-                    m_fifo ? 150'000'000ull : 30'000'000ull, acquire, VK_NULL_HANDLE, &acquiredIndex);
-                if (acquireResult == VK_SUCCESS || acquireResult == VK_SUBOPTIMAL_KHR)
-                {
-                    acquired.push_back(acquiredIndex);
-                    continue;
-                }
-                if (acquireResult == VK_TIMEOUT || acquireResult == VK_NOT_READY)
-                    break;
-                Logger::err("FG: inner acquire failed (" + std::to_string(acquireResult) + ")");
-                if (acquireResult == VK_ERROR_DEVICE_LOST)
-                    m_ready.store(false, std::memory_order_release);
-                break;
-            }
-            if (acquired.empty())
-                m_probeCooldown = 2;
-        }
-        if (acquired.empty())
-        {
-            m_syncValue = appSignal + generatedCount;
-            m_sourceIndex ^= 1;
-            m_firstSourceUpload = false;
-            return presentAfterUpload();
-        }
-
-        m_probeCooldown = 0;
-        const uint32_t insertCount = static_cast<uint32_t>(acquired.size());
-        m_lastInsertCount = insertCount;
-        Logger::debug("FG: insert batch " + std::to_string(insertCount) + "/"
-            + std::to_string(wanted) + " target=x" + std::to_string(m_insertTarget + 1)
-            + " good=" + std::to_string(m_goodFrames)
-            + " refresh=" + std::to_string(m_refreshIntervalUs));
 
         // If a generated copy cannot be submitted, present the real frame in
         // each still-acquired slot. Swapchain images have no explicit release
-        // API, so a successful present is the only bounded cleanup path.
+        // API, so a successful present is the only bounded cleanup path. The
+        // copies wait only on the upload's own timeline value, never the host.
         const auto releaseAcquired = [&](uint32_t begin) -> VkResult {
             const VkAccessFlags sourceAccess = sourceLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                 ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_NONE;
+            flushPaced();
             for (uint32_t i = begin; i < insertCount; ++i)
             {
                 InnerSyncPass& inner = pass.innerSyncPasses[i];
@@ -1294,7 +1206,7 @@ namespace VKIntox::FrameGen
                 if (logicalDevice->vkd.EndCommandBuffer(command) != VK_SUCCESS)
                     return VK_ERROR_UNKNOWN;
 
-                VkSemaphore waits[2] = {m_syncSemaphore, inner.acquireSemaphore};
+                VkSemaphore releaseWaits[2] = {m_syncSemaphore, inner.acquireSemaphore};
                 uint64_t values[2] = {appSignal, 0};
                 VkPipelineStageFlags stages[2] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
@@ -1307,13 +1219,13 @@ namespace VKIntox::FrameGen
                 submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                 submit.pNext = &timeline;
                 submit.waitSemaphoreCount = 2;
-                submit.pWaitSemaphores = waits;
+                submit.pWaitSemaphores = releaseWaits;
                 submit.pWaitDstStageMask = stages;
                 submit.commandBufferCount = 1;
                 submit.pCommandBuffers = &command;
                 submit.signalSemaphoreCount = 1;
                 submit.pSignalSemaphores = &signal;
-                if (submitToQueue(logicalDevice, logicalDevice->queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS)
+                if (submitWork(1, &submit, VK_NULL_HANDLE) != VK_SUCCESS)
                     return VK_ERROR_UNKNOWN;
 
                 VkPresentInfoKHR info{};
@@ -1330,12 +1242,105 @@ namespace VKIntox::FrameGen
             return VK_SUCCESS;
         };
 
-        if (hostLost())
+        // Evenly spaced positions for exactly the frames that will be shown,
+        // plus the real gap between the two sources so MAKO's motion reuse
+        // knows when the cadence is uneven.
+        float timestamps[8] = {};
+        for (uint32_t i = 0; i < insertCount && i < 8; ++i)
+            timestamps[i] = static_cast<float>(i + 1) / static_cast<float>(insertCount + 1);
+        const uint64_t realIntervalNs = presentGapUs > 0 && presentGapUs <= 150000
+            ? presentGapUs * 1000ull : 0ull;
+        const bool scheduled = !hostLost()
+            && (insertCount > 0
+                ? m_engineContext->scheduleFrames(timestamps, insertCount, realIntervalNs)
+                : m_engineContext->scheduleHistory(realIntervalNs));
+        if (!scheduled || hostLost())
         {
+            Logger::err("FG: host unavailable; frame generation stops until its settings change");
             m_ready.store(false, std::memory_order_release);
             const VkResult released = releaseAcquired(0);
             return released == VK_SUCCESS ? presentAfterUpload() : released;
         }
+
+        // every batch advances the timeline by the trigger plus the frames
+        // the host generated for it; the next trigger must follow the host's
+        // last value (an off-by-one here stalls the host)
+        m_syncValue = appSignal + insertCount;
+        m_sourceIndex ^= 1;
+        m_firstSourceUpload = false;
+
+        if (insertCount == 0)
+            return presentAfterUpload();
+
+        m_probeCooldown = 0;
+        Logger::debug("FG: insert batch " + std::to_string(insertCount) + "/"
+            + std::to_string(wanted) + " gap=" + std::to_string(presentGapUs));
+
+        // Paced mode needs the layer's own present queue. The app's present
+        // chain rides on the real frame: present ids, present fences and
+        // per-present modes are copied into the paced item (the app's structs
+        // are gone by the time the presenter thread issues it). Rosemary sends
+        // present ids, and falling back to back-to-back presents for it meant
+        // MAILBOX kept only the real frame: FG counted frames nobody saw.
+        PacedPresent realItem{};
+        realItem.swapchain = swapchain->handle;
+        realItem.imageIndex = index;
+        realItem.wait = pass.presentSemaphore;
+        realItem.readyValue = appSignal;
+        bool paced = m_presenterQueue != VK_NULL_HANDLE && m_presenter.joinable();
+        std::string chainText;
+        for (auto* next = static_cast<const VkBaseInStructure*>(originalPresentInfo->pNext); next; next = next->pNext)
+        {
+            chainText += " " + std::to_string(static_cast<int>(next->sType));
+            if (next->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR)
+            {
+                auto* ids = reinterpret_cast<const VkPresentIdKHR*>(next);
+                if (ids->swapchainCount >= 1 && ids->pPresentIds)
+                {
+                    realItem.hasPresentId = true;
+                    realItem.presentId = ids->pPresentIds[0];
+                }
+            }
+#ifdef VK_KHR_present_id2
+            else if (next->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR)
+            {
+                auto* ids = reinterpret_cast<const VkPresentId2KHR*>(next);
+                if (ids->swapchainCount >= 1 && ids->pPresentIds)
+                {
+                    realItem.hasPresentId2 = true;
+                    realItem.presentId2 = ids->pPresentIds[0];
+                }
+            }
+#endif
+            else if (next->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT)
+            {
+                auto* fences = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(next);
+                if (fences->swapchainCount >= 1 && fences->pFences)
+                    realItem.presentFence = fences->pFences[0];
+            }
+            else if (next->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT)
+            {
+                auto* modes = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(next);
+                if (modes->swapchainCount >= 1 && modes->pPresentModes)
+                {
+                    realItem.hasPresentMode = true;
+                    realItem.presentMode = modes->pPresentModes[0];
+                }
+            }
+            // anything else (present regions, timing hints) is advisory and
+            // is dropped
+        }
+        if (!m_loggedPresentMode)
+        {
+            m_loggedPresentMode = true;
+            Logger::info(std::string("FG: ") + (paced
+                ? "paced presentation on the layer's present queue"
+                : "immediate presentation (no spare present queue)")
+                + (chainText.empty() ? "" : "; app present chain sTypes:" + chainText));
+        }
+        std::vector<PacedPresent> pacedItems;
+        if (paced)
+            pacedItems.reserve(insertCount + 1);
 
         // generated frame i is copied from the host's destination image into
         // the i-th extra acquired image; the application's own image keeps the
@@ -1343,12 +1348,6 @@ namespace VKIntox::FrameGen
         // acquisition order, so the real frame never needs a second copy.
         for (uint32_t i = 0; i < insertCount; ++i)
         {
-            if (hostLost())
-            {
-                m_ready.store(false, std::memory_order_release);
-                const VkResult released = releaseAcquired(i);
-                return released == VK_SUCCESS ? presentAfterUpload() : released;
-            }
             InnerSyncPass& inner = pass.innerSyncPasses[i];
             const uint32_t targetIndex = acquired[i];
             VkImage target = swapchain->images[targetIndex];
@@ -1397,14 +1396,15 @@ namespace VKIntox::FrameGen
                 return released == VK_SUCCESS ? presentAfterUpload() : released;
             }
 
-            // the host signals this frame at appSignal + i + 1; the copy also
-            // waits for its acquired image to be released by the display
+            // the host signals this frame at appSignal + i + 1. If it died
+            // since scheduling, its loss handler releases the timeline, so
+            // this wait cannot strand the queue.
             VkSemaphore innerWaits[2] = { m_syncSemaphore, inner.acquireSemaphore };
             uint64_t waitValues[2] = { appSignal + i + 1, 0 };
-            const uint32_t waitCount = 2;
+            const uint32_t innerWaitCount = 2;
             VkTimelineSemaphoreSubmitInfo innerTimeline{};
             innerTimeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-            innerTimeline.waitSemaphoreValueCount = waitCount;
+            innerTimeline.waitSemaphoreValueCount = innerWaitCount;
             innerTimeline.pWaitSemaphoreValues = waitValues;
             VkPipelineStageFlags innerStages[2] = {
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -1413,7 +1413,7 @@ namespace VKIntox::FrameGen
             VkSubmitInfo innerSubmit{};
             innerSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             innerSubmit.pNext = &innerTimeline;
-            innerSubmit.waitSemaphoreCount = waitCount;
+            innerSubmit.waitSemaphoreCount = innerWaitCount;
             innerSubmit.pWaitSemaphores = innerWaits;
             innerSubmit.pWaitDstStageMask = innerStages;
             innerSubmit.commandBufferCount = 1;
@@ -1421,13 +1421,25 @@ namespace VKIntox::FrameGen
             innerSubmit.signalSemaphoreCount = 1;
             innerSubmit.pSignalSemaphores = &inner.copySemaphore;
 
-            vr = submitToQueue(logicalDevice, logicalDevice->queue, 1, &innerSubmit, VK_NULL_HANDLE);
+            vr = submitWork(1, &innerSubmit, VK_NULL_HANDLE);
             if (vr != VK_SUCCESS)
             {
                 Logger::err("FG: inner copy submit failed (" + std::to_string(vr) + ")");
                 m_ready.store(false, std::memory_order_release);
                 const VkResult released = releaseAcquired(i);
                 return released == VK_SUCCESS ? presentAfterUpload() : released;
+            }
+
+            if (paced)
+            {
+                PacedPresent item{};
+                item.swapchain = swapchain->handle;
+                item.imageIndex = targetIndex;
+                item.wait = inner.copySemaphore;
+                // the host's signal for this frame; the blit after it is tiny
+                item.readyValue = appSignal + i + 1;
+                pacedItems.push_back(item);
+                continue;
             }
 
             VkSemaphore presentWait = inner.copySemaphore;
@@ -1448,23 +1460,46 @@ namespace VKIntox::FrameGen
                 const VkResult released = releaseAcquired(i + 1);
                 return released == VK_SUCCESS ? presentAfterUpload() : released;
             }
-            if (!m_fifo && m_passIntervalUs > 0)
-            {
-                // without FIFO nothing paces the queue: space the commits one
-                // slot apart, or the compositor keeps only the last one and
-                // the generated frame never reaches the screen
-                std::this_thread::sleep_for(std::chrono::microseconds(
-                    m_passIntervalUs / m_multiplier));
-            }
         }
         FpsMetrics::addGeneratedFrames(static_cast<int>(insertCount));
+        batchInserts = insertCount;
 
-        // every batch advances the timeline by the trigger plus the frames
-        // the host generated; the next trigger must follow the host's last
-        // value, not the trigger's (an off-by-one here stalls the host)
-        m_syncValue = appSignal + generatedCount;
-        m_sourceIndex ^= 1;
-        m_firstSourceUpload = false;
+        if (paced)
+        {
+            // generated frames first, evenly over one real-frame interval,
+            // then the real frame; the next batch's first frame lands one
+            // step after it. Offsets count from when the first generated
+            // frame is ready, which the presenter learns from the timeline.
+            // The app's present fence is signalled as soon as the layer is
+            // done with everything the app handed over (its semaphores were
+            // consumed by the effect submit, its image by the upload), not
+            // when the paced real present finally goes out most of a frame
+            // later. Rosemary waits on it before reusing a frame's resources,
+            // so tying it to the paced present slowed the game more the higher
+            // the multiplier. Swapchain teardown drains the presenter first, so
+            // destroying the swapchain after the fence stays safe.
+            if (realItem.presentFence != VK_NULL_HANDLE
+                && submitWork(0, nullptr, realItem.presentFence) == VK_SUCCESS)
+                realItem.presentFence = VK_NULL_HANDLE;
+            pacedItems.push_back(realItem);
+            const auto step = std::chrono::microseconds(m_passIntervalUs / (insertCount + 1));
+            {
+                std::lock_guard<std::mutex> lock(m_pacedMutex);
+                ++m_pacedBatch;
+                for (size_t k = 0; k < pacedItems.size(); ++k)
+                {
+                    pacedItems[k].offset = step * static_cast<int64_t>(k);
+                    pacedItems[k].step = step;
+                    pacedItems[k].batch = m_pacedBatch;
+                    m_paced.push_back(pacedItems[k]);
+                }
+            }
+            m_pacedCv.notify_one();
+            // a failure from an earlier paced present is reported now, so the
+            // app still sees OUT_OF_DATE and recreates
+            const int deferred = m_pacedError.exchange(VK_SUCCESS);
+            return static_cast<VkResult>(deferred);
+        }
 
         // the real frame is still in the application's image (the upload only
         // read it). It is presented last, after the generated ones, and only
@@ -1478,8 +1513,178 @@ namespace VKIntox::FrameGen
         destroy();
     }
 
+    VkResult FgSwapchain::submitWork(uint32_t count, const VkSubmitInfo* submits, VkFence fence)
+    {
+        LogicalDevice* device = m_logicalDevice;
+        if (device->fgWorkQueue == VK_NULL_HANDLE)
+            return submitToQueue(device, device->queue, count, submits, fence);
+        std::lock_guard<std::mutex> lock(device->fgWorkQueueMutex);
+        return device->vkd.QueueSubmit(device->fgWorkQueue, count, submits, fence);
+    }
+
+    bool FgSwapchain::waitReady(uint64_t value) const
+    {
+        if (value == 0 || m_syncSemaphore == VK_NULL_HANDLE)
+            return true;
+        auto wait = m_logicalDevice->vkd.WaitSemaphores
+            ? m_logicalDevice->vkd.WaitSemaphores : m_logicalDevice->vkd.WaitSemaphoresKHR;
+        if (wait == nullptr)
+            return false;
+        VkSemaphoreWaitInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        info.semaphoreCount = 1;
+        info.pSemaphores = &m_syncSemaphore;
+        info.pValues = &value;
+        // bounded: a lost host releases the timeline through its loss
+        // handler, and a stuck one must not hold the swapchain's images
+        return wait(m_logicalDevice->device, &info, 100'000'000ull) == VK_SUCCESS;
+    }
+
+    void FgSwapchain::presenterLoop()
+    {
+        std::unique_lock<std::mutex> lock(m_pacedMutex);
+        uint64_t baseBatch = 0;
+        std::chrono::steady_clock::time_point batchBase{};
+        std::chrono::steady_clock::time_point lastPresent{};
+        std::chrono::steady_clock::duration lastStep{};
+        for (;;)
+        {
+            m_pacedCv.wait(lock, [&] { return m_presenterStop || !m_paced.empty(); });
+            if (m_paced.empty())
+                return;
+            const PacedPresent item = m_paced.front();
+            m_paced.pop_front();
+            m_presenterBusy = true;
+            const bool flushing = m_presenterStop || m_flushPaced;
+            lock.unlock();
+
+            // Wait (on the CPU) until the frame is rendered, so its slot is
+            // counted from when it can actually be shown. Scheduling from the
+            // submit time put several frames into one refresh whenever
+            // generation took longer than a slot, and MAILBOX kept only the
+            // last of them.
+            if (!flushing)
+                waitReady(item.readyValue);
+            const auto now = std::chrono::steady_clock::now();
+
+            lock.lock();
+            if (item.batch != baseBatch)
+            {
+                // a batch starts when its first frame is ready, but never
+                // sooner than one step after the previous batch's real frame,
+                // so the real frame keeps its share of the interval
+                baseBatch = item.batch;
+                batchBase = now;
+                if (lastPresent.time_since_epoch().count() != 0 && lastPresent + lastStep > batchBase
+                    && lastPresent + lastStep < now + std::chrono::milliseconds(50))
+                    batchBase = lastPresent + lastStep;
+            }
+            lastStep = item.step;
+            // sleep to the item's slot; skip the wait on flush/stop, or when
+            // the game is more than a whole batch ahead (catch up, do not let
+            // the latency grow without bound)
+            m_pacedCv.wait_until(lock, batchBase + item.offset, [&] {
+                return m_presenterStop || m_flushPaced || m_pacedBatch > item.batch + 1;
+            });
+            lock.unlock();
+
+            VkPresentInfoKHR info{};
+            info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+            info.waitSemaphoreCount = 1;
+            info.pWaitSemaphores = &item.wait;
+            info.swapchainCount = 1;
+            info.pSwapchains = &item.swapchain;
+            info.pImageIndices = &item.imageIndex;
+            const void* chain = nullptr;
+            VkPresentIdKHR presentId{};
+            if (item.hasPresentId)
+            {
+                presentId.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
+                presentId.pNext = chain;
+                presentId.swapchainCount = 1;
+                presentId.pPresentIds = &item.presentId;
+                chain = &presentId;
+            }
+#ifdef VK_KHR_present_id2
+            VkPresentId2KHR presentId2{};
+            if (item.hasPresentId2)
+            {
+                presentId2.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
+                presentId2.pNext = chain;
+                presentId2.swapchainCount = 1;
+                presentId2.pPresentIds = &item.presentId2;
+                chain = &presentId2;
+            }
+#endif
+            VkSwapchainPresentFenceInfoEXT presentFence{};
+            if (item.presentFence != VK_NULL_HANDLE)
+            {
+                presentFence.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
+                presentFence.pNext = chain;
+                presentFence.swapchainCount = 1;
+                presentFence.pFences = &item.presentFence;
+                chain = &presentFence;
+            }
+            VkSwapchainPresentModeInfoEXT presentMode{};
+            if (item.hasPresentMode)
+            {
+                presentMode.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT;
+                presentMode.pNext = chain;
+                presentMode.swapchainCount = 1;
+                presentMode.pPresentModes = &item.presentMode;
+                chain = &presentMode;
+            }
+            info.pNext = chain;
+            const VkResult result = m_logicalDevice->vkd.QueuePresentKHR(m_presenterQueue, &info);
+            if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+            {
+                int expected = VK_SUCCESS;
+                m_pacedError.compare_exchange_strong(expected, static_cast<int>(result));
+            }
+            lock.lock();
+            lastPresent = std::chrono::steady_clock::now();
+            m_presenterBusy = false;
+            if (m_paced.empty())
+                m_pacedDoneCv.notify_all();
+        }
+    }
+
+    void FgSwapchain::flushPaced() noexcept
+    {
+        if (!m_presenter.joinable())
+            return;
+        try
+        {
+            std::unique_lock<std::mutex> lock(m_pacedMutex);
+            if (m_paced.empty() && !m_presenterBusy)
+                return;
+            m_flushPaced = true;
+            m_pacedCv.notify_all();
+            m_pacedDoneCv.wait(lock, [&] { return m_paced.empty() && !m_presenterBusy; });
+            m_flushPaced = false;
+        }
+        catch (...)
+        {
+        }
+    }
+
+    void FgSwapchain::stopPresenter() noexcept
+    {
+        if (!m_presenter.joinable())
+            return;
+        {
+            std::lock_guard<std::mutex> lock(m_pacedMutex);
+            m_presenterStop = true;
+        }
+        m_pacedCv.notify_all();
+        // every queued present still runs: an acquired image that is never
+        // presented would be lost to the swapchain for good
+        try { m_presenter.join(); } catch (...) {}
+    }
+
     void FgSwapchain::destroy() noexcept
     {
+        stopPresenter();
         m_ready.store(false, std::memory_order_release);
         m_stopWarmup.store(true, std::memory_order_release);
         if (m_warmupThread.joinable())
@@ -1506,6 +1711,25 @@ namespace VKIntox::FrameGen
         LogicalDevice* logicalDevice = m_logicalDevice;
         if (logicalDevice == nullptr)
             return;
+
+        // Swapchain teardown only idles the game's queue; this engine's
+        // uploads and copies ran on the FG work queue, so wait for those
+        // (bounded: the host's loss handler releases anything it strands).
+        if (logicalDevice->fgWorkQueue != VK_NULL_HANDLE)
+        {
+            VkFenceCreateInfo fenceInfo{};
+            fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            VkFence drained = VK_NULL_HANDLE;
+            if (logicalDevice->vkd.CreateFence(logicalDevice->device, &fenceInfo, nullptr, &drained) == VK_SUCCESS)
+            {
+                const bool submitted = submitWork(0, nullptr, drained) == VK_SUCCESS;
+                if (submitted && logicalDevice->vkd.WaitForFences(logicalDevice->device, 1, &drained, VK_TRUE,
+                                                                  1'000'000'000ull) != VK_SUCCESS)
+                    Logger::warn("FG: work queue did not drain before engine teardown");  // fence leaked: still pending
+                else
+                    logicalDevice->vkd.DestroyFence(logicalDevice->device, drained, nullptr);
+            }
+        }
 
         for (size_t i = 0; i < m_frameSourceImages.size(); ++i)
         {

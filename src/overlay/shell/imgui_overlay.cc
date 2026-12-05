@@ -51,6 +51,10 @@ namespace VKIntox
 {
     namespace
     {
+        // ImGui vertex/index ring slots per swapchain image: the shell's own
+        // draws plus one replay per generated frame (x4 inserts three).
+        constexpr uint32_t kDrawCallsPerPresent = 8;
+
         // compact like a macOS titlebar: just enough for the brand row.
         float OverlayTitleBarHeight()
         {
@@ -1344,8 +1348,16 @@ namespace VKIntox
         // causes ImGui's internal vertex/index ring buffer to wrap too early,
         // overwriting buffers still in-flight on the GPU → ghost trails,
         // stale vertices, and black corruption artefacts.
-        initInfo.MinImageCount = imageCount;
-        initInfo.ImageCount = imageCount;
+        //
+        // The ring advances once per RenderDrawData call, not once per present.
+        // Frame generation replays the draw data onto every generated frame (up
+        // to three per present at x4) on top of the shell's own draws, so a ring
+        // of imageCount slots wrapped several times per swapchain cycle: a
+        // vertex buffer was rewritten while the GPU still read it, and when the
+        // UI grew (clicking a mode button) it was destroyed in flight, which
+        // ended in device lost. Size it for the worst case per present.
+        initInfo.MinImageCount = std::max<uint32_t>(imageCount, 2u);
+        initInfo.ImageCount = std::max<uint32_t>(imageCount, 2u) * kDrawCallsPerPresent;
         initInfo.PipelineInfoMain.RenderPass = renderPass;
 
         ImGui_ImplVulkan_Init(&initInfo);
@@ -2114,6 +2126,74 @@ namespace VKIntox
         replayFramebuffers.clear();
     }
 
+    bool ImGuiOverlay::ensureImageSlots(uint32_t count)
+    {
+        if (commandBuffers.size() >= count && commandBufferFences.size() >= count)
+            return true;
+        if (!logicalDevice || commandPool == VK_NULL_HANDLE)
+            return false;
+        const size_t oldCommands = commandBuffers.size();
+        if (oldCommands < count)
+        {
+            std::vector<VkCommandBuffer> extra(count - oldCommands, VK_NULL_HANDLE);
+            VkCommandBufferAllocateInfo allocInfo = {};
+            allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            allocInfo.commandPool = commandPool;
+            allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            allocInfo.commandBufferCount = static_cast<uint32_t>(extra.size());
+            if (logicalDevice->vkd.AllocateCommandBuffers(logicalDevice->device, &allocInfo, extra.data()) != VK_SUCCESS)
+            {
+                Logger::err("ImGui: could not grow command buffers to " + std::to_string(count));
+                return false;
+            }
+            commandBuffers.insert(commandBuffers.end(), extra.begin(), extra.end());
+        }
+        VkFenceCreateInfo fenceInfo = {};
+        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        while (commandBufferFences.size() < count)
+        {
+            VkFence fence = VK_NULL_HANDLE;
+            if (logicalDevice->vkd.CreateFence(logicalDevice->device, &fenceInfo, nullptr, &fence) != VK_SUCCESS)
+            {
+                Logger::err("ImGui: could not grow fences to " + std::to_string(count));
+                return false;
+            }
+            commandBufferFences.push_back(fence);
+        }
+        Logger::debug("ImGui: per-image slots grown to " + std::to_string(count));
+        return true;
+    }
+
+    void ImGuiOverlay::releaseImageViews(const std::vector<VkImageView>& views)
+    {
+        if (!logicalDevice || views.empty())
+            return;
+        const auto dying = [&](VkImageView view) {
+            return view != VK_NULL_HANDLE && std::find(views.begin(), views.end(), view) != views.end();
+        };
+        for (size_t i = 0; i < framebufferImageViews.size() && i < framebuffers.size(); ++i)
+        {
+            if (!dying(framebufferImageViews[i]))
+                continue;
+            if (framebuffers[i] != VK_NULL_HANDLE)
+                logicalDevice->vkd.DestroyFramebuffer(logicalDevice->device, framebuffers[i], nullptr);
+            framebuffers[i] = VK_NULL_HANDLE;
+            framebufferImageViews[i] = VK_NULL_HANDLE;
+        }
+        for (auto it = replayFramebuffers.begin(); it != replayFramebuffers.end();)
+        {
+            if (!dying(it->view))
+            {
+                ++it;
+                continue;
+            }
+            if (it->framebuffer != VK_NULL_HANDLE)
+                logicalDevice->vkd.DestroyFramebuffer(logicalDevice->device, it->framebuffer, nullptr);
+            it = replayFramebuffers.erase(it);
+        }
+    }
+
     bool ImGuiOverlay::ensureSnapshotResources(uint32_t width, uint32_t height)
     {
         if (!logicalDevice || !backendInitialized || width == 0 || height == 0)
@@ -2431,6 +2511,12 @@ namespace VKIntox
         }
         if (captureFrame)
             ensureSnapshotResources(width, height);
+
+        // The overlay lives with the device and was sized for the first
+        // swapchain; frame generation grows the pool by four images, so
+        // turning it on indexed past these arrays and crashed the game.
+        if (!ensureImageSlots(imageIndex + 1))
+            return VK_NULL_HANDLE;
 
         // Wait for previous use of this command buffer to complete.
         // Adaptive timeout: 4x the measured frame time (generous margin for GPU

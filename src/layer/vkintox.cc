@@ -2314,6 +2314,46 @@ namespace VKIntox
 
         modifiedCreateInfo.pNext = extendedDevicePNext;
 
+        // One extra queue in the layer's graphics family, owned by the FG
+        // presenter thread. Presenting generated frames on a schedule needs a
+        // second thread, and that thread must not share a queue with the
+        // game's own submits (queues are externally synchronized).
+        std::vector<VkDeviceQueueCreateInfo> fgQueueInfos;
+        std::vector<float> fgQueuePriorities;
+        int fgPresentFamily = -1;
+        uint32_t fgPresentIndex = 0;
+        bool fgWorkQueueRequested = false;
+        if (FrameGen::engineAvailable() && pCreateInfo->queueCreateInfoCount > 0)
+        {
+            uint32_t familyCount = 0;
+            instanceDispatchMap[GetKey(physicalDevice)].GetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, nullptr);
+            std::vector<VkQueueFamilyProperties> families(familyCount);
+            instanceDispatchMap[GetKey(physicalDevice)].GetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, families.data());
+            fgQueueInfos.assign(pCreateInfo->pQueueCreateInfos, pCreateInfo->pQueueCreateInfos + pCreateInfo->queueCreateInfoCount);
+            for (auto& info : fgQueueInfos)
+            {
+                if (info.queueFamilyIndex >= familyCount
+                    || !(families[info.queueFamilyIndex].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+                    continue;
+                if (info.queueCount < families[info.queueFamilyIndex].queueCount && info.flags == 0)
+                {
+                    // one queue for paced presents, and a second for FG GPU
+                    // work when the family has room
+                    fgWorkQueueRequested = info.queueCount + 2 <= families[info.queueFamilyIndex].queueCount;
+                    fgQueuePriorities.assign(info.pQueuePriorities, info.pQueuePriorities + info.queueCount);
+                    fgQueuePriorities.push_back(1.0f);
+                    if (fgWorkQueueRequested)
+                        fgQueuePriorities.push_back(1.0f);
+                    fgPresentFamily = static_cast<int>(info.queueFamilyIndex);
+                    fgPresentIndex = info.queueCount;
+                    info.queueCount += fgWorkQueueRequested ? 2 : 1;
+                    info.pQueuePriorities = fgQueuePriorities.data();
+                    modifiedCreateInfo.pQueueCreateInfos = fgQueueInfos.data();
+                }
+                break;  // the layer works on the first graphics family only
+            }
+        }
+
         VkResult ret = createFunc(physicalDevice, &modifiedCreateInfo, pAllocator, pDevice);
 
         if (ret != VK_SUCCESS)
@@ -2444,6 +2484,28 @@ namespace VKIntox
 
                 initializeDispatchTable(logicalDevice->queue, logicalDevice->device);
 
+                if (fgPresentFamily == static_cast<int>(queueInfo.queueFamilyIndex))
+                {
+                    logicalDevice->vkd.GetDeviceQueue(logicalDevice->device, queueInfo.queueFamilyIndex,
+                                                      fgPresentIndex, &logicalDevice->fgPresentQueue);
+                    if (logicalDevice->fgPresentQueue != VK_NULL_HANDLE)
+                    {
+                        initializeDispatchTable(logicalDevice->fgPresentQueue, logicalDevice->device);
+                        Logger::info("FG: dedicated present queue " + std::to_string(fgPresentIndex)
+                                     + " in family " + std::to_string(queueInfo.queueFamilyIndex));
+                    }
+                    if (fgWorkQueueRequested)
+                    {
+                        logicalDevice->vkd.GetDeviceQueue(logicalDevice->device, queueInfo.queueFamilyIndex,
+                                                          fgPresentIndex + 1, &logicalDevice->fgWorkQueue);
+                        if (logicalDevice->fgWorkQueue != VK_NULL_HANDLE)
+                        {
+                            initializeDispatchTable(logicalDevice->fgWorkQueue, logicalDevice->device);
+                            Logger::info("FG: dedicated work queue " + std::to_string(fgPresentIndex + 1));
+                        }
+                    }
+                }
+
                 break;
             }
         }
@@ -2503,6 +2565,10 @@ namespace VKIntox
                 ++swapIt;
             }
         }
+
+        // the swapchains held the device's shared FG backend; drop the cache's
+        // reference too so the host program ends with the device
+        FrameGen::releaseEngineInstance(logicalDevice);
 
         // Destroy ImGui overlay before device (it uses device resources)
         logicalDevice->imguiOverlay.reset();
@@ -2721,6 +2787,34 @@ namespace VKIntox
         logicalSwapchain->presentMode         = modifiedCreateInfo.presentMode;
         if (fgCreateApplied)
             logicalSwapchain->fgCreateProfile = fgProfile;
+        logicalSwapchain->fgCapable = fgCreateApplied;
+        // FIFO is reachable through a recreation unless the app's own list
+        // of switchable present modes leaves it out
+        logicalSwapchain->fgFifoReachable = true;
+        for (auto* next = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext); next; next = next->pNext)
+        {
+            if (next->sType != VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT)
+                continue;
+            const auto* modes = reinterpret_cast<const VkSwapchainPresentModesCreateInfoEXT*>(next);
+            bool listed = false;
+            for (uint32_t i = 0; i < modes->presentModeCount; ++i)
+                listed |= modes->pPresentModes[i] == VK_PRESENT_MODE_FIFO_KHR;
+            logicalSwapchain->fgFifoReachable = listed;
+        }
+
+        // Creating a swapchain retires oldSwapchain, and the driver may free
+        // its unacquired images right away. An FG engine still being built
+        // for it records copies of exactly those images, so finish and drop
+        // it first; a retired swapchain never needs one.
+        if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE)
+        {
+            auto retiredIt = swapchainMap.find(pCreateInfo->oldSwapchain);
+            if (retiredIt != swapchainMap.end() && retiredIt->second && retiredIt->second->fgBuild)
+            {
+                Logger::debug("CreateSwapchainKHR: finishing the FG build of the retiring swapchain");
+                retiredIt->second->fgBuild.reset();
+            }
+        }
 
         VkResult result = logicalDevice->vkd.CreateSwapchainKHR(device, &modifiedCreateInfo, pAllocator, swapchain);
         if (result == VK_SUCCESS && swapchain != nullptr && *swapchain != VK_NULL_HANDLE)
@@ -3803,15 +3897,33 @@ namespace VKIntox
             // in-flight effect submissions have completed.
             if (deviceForSettings && deviceForSettings->pendingChainReload)
             {
-                bool gpuDone = true;
+                // Wait for the in-flight effect submissions instead of polling
+                // for a present where they all happen to be finished: a busy
+                // GPU still runs the previous frame when the next present
+                // arrives, so the poll kept failing and an effect toggle took
+                // up to five seconds to show. The wait is bounded; on timeout
+                // the next present tries again.
+                std::vector<VkFence> inFlight;
                 for (auto& [_, sc] : swapchainMap)
                 {
-                    if (sc && sc->logicalDevice == deviceForSettings && !sc->fakeImages.empty()
-                        && !depthRebuildFencesReady(deviceForSettings, sc.get()))
+                    if (!sc || sc->logicalDevice != deviceForSettings || sc->fakeImages.empty())
+                        continue;
+                    for (size_t i = 0; i < sc->effectSubmitFences.size(); ++i)
                     {
-                        gpuDone = false;
-                        break;
+                        if (i < sc->effectSubmitFenceUsed.size() && sc->effectSubmitFenceUsed[i]
+                            && sc->effectSubmitFences[i] != VK_NULL_HANDLE)
+                            inFlight.push_back(sc->effectSubmitFences[i]);
                     }
+                }
+                bool gpuDone = true;
+                if (!inFlight.empty())
+                {
+                    const VkResult waitResult = deviceForSettings->vkd.WaitForFences(
+                        deviceForSettings->device, static_cast<uint32_t>(inFlight.size()), inFlight.data(),
+                        VK_TRUE, 100'000'000ull);
+                    if (waitResult == VK_ERROR_DEVICE_LOST)
+                        panicLayer(deviceForSettings, "Device lost while waiting to reload effects");
+                    gpuDone = waitResult == VK_SUCCESS;
                 }
 
                 if (gpuDone)
@@ -4522,21 +4634,127 @@ namespace VKIntox
                         && a.halfPrecision == b.halfPrecision
                         && a.dllPath == b.dllPath;
                 };
+                // an engine finished building in the background: adopt it, and
+                // let the checks below retire it if settings moved on meanwhile
+                if (logicalSwapchain->fgBuild
+                    && logicalSwapchain->fgBuild->done.load(std::memory_order_acquire))
+                {
+                    auto build = std::move(logicalSwapchain->fgBuild);
+                    if (build->thread.joinable())
+                        build->thread.join();
+                    logicalSwapchain->fgProfile = build->profile;
+                    if (build->result)
+                    {
+                        logicalSwapchain->fg = std::move(build->result);
+                        logicalSwapchain->fgStale = false;
+                    }
+                    else
+                    {
+                        Logger::err("FG: init failed, frame generation stays off until the next settings change: "
+                                    + build->error);
+                        logicalSwapchain->fgInitFailed = true;
+                    }
+                }
+
                 const bool sameEngine = logicalSwapchain->fg
                     && logicalSwapchain->fgProfile.enabled
                     && sameEngineProfile(logicalSwapchain->fgProfile, profile);
-                const bool createEnabled = logicalSwapchain->fgCreateProfile.enabled;
+                // the create hook prepared this swapchain for FG (usage bit and
+                // the session's fixed image count), whether FG was on or not
+                const bool createEnabled = logicalSwapchain->fgCapable;
                 const auto requestRecreate = [&] {
+                    if (!logicalSwapchain->fgRecreateRequested)
+                        logicalSwapchain->fgRecreateRequestedAt = logicalSwapchain->fgPresentCount;
                     logicalSwapchain->fgRecreateRequested = true;
                     fgNeedsRecreate = true;
                 };
 
+                // Engines replaced in place below are destroyed once every
+                // image has been acquired again since (their queued generated
+                // frames are then off the display) and the queue has drained.
+                if (!logicalSwapchain->fgRetired.empty())
+                {
+                    const uint32_t settle = logicalSwapchain->imageCount * 3 + 8;
+                    auto& retired = logicalSwapchain->fgRetired;
+                    const bool due = std::any_of(retired.begin(), retired.end(), [&](const auto& r) {
+                        return logicalSwapchain->fgPresentCount - r.retiredAtPresent >= settle;
+                    });
+                    if (due && waitQueueIdleBounded(logicalDevice, "FG engine retire", 250))
+                    {
+                        retired.erase(std::remove_if(retired.begin(), retired.end(), [&](const auto& r) {
+                            return logicalSwapchain->fgPresentCount - r.retiredAtPresent >= settle;
+                        }), retired.end());
+                    }
+                }
+
+                // Swaps the live engine out without touching the swapchain;
+                // the next block builds a fresh one for the current profile.
+                const auto retireEngine = [&] {
+                    if (logicalSwapchain->fg)
+                    {
+                        // its paced frames go out before the next engine's
+                        logicalSwapchain->fg->drainPresents();
+                        logicalSwapchain->fgRetired.push_back(
+                            {std::move(logicalSwapchain->fg), logicalSwapchain->fgPresentCount});
+                    }
+                    logicalSwapchain->fgStale = false;
+                    logicalSwapchain->fgInitFailed = false;
+                    logicalSwapchain->fgChangeLogged = false;
+                    logicalSwapchain->fgRecreateRequested = false;
+                };
+
+                // FIFO is what lets generated frames reach the screen. A
+                // swapchain created with FG off keeps the app's mode; switching
+                // FG on asks the app once to recreate (same image count, so it
+                // is no different from a resize). If the app ignores that,
+                // FG runs anyway on CPU pacing rather than staying off.
+                const bool swapchainFifo = FrameGen::presentModeQueuesEveryFrame(logicalSwapchain->presentMode);
+                // vsync is no longer forced, so FG never waits for a recreation
+                (void)swapchainFifo;
+                const bool waitingForFifo = false;
+
                 if (!profile.enabled)
                 {
+                    // Switching off never recreates the swapchain: the image
+                    // count and present mode stay as they are until the app
+                    // recreates for its own reasons. A recreation here was
+                    // what crashed Rosemary. The engine is retired in place.
                     if (logicalSwapchain->fg)
-                        logicalSwapchain->fgStale = true;
-                    if (createEnabled)
-                        requestRecreate();
+                    {
+                        Logger::info("FG: switched off; retiring the engine in place");
+                        retireEngine();
+                    }
+                    logicalSwapchain->fgStale = false;
+                    logicalSwapchain->fgRecreateRequested = false;
+                    // a failure is retried the next time FG is switched on
+                    logicalSwapchain->fgInitFailed = false;
+                }
+                else if (!FrameGen::FgSwapchain::active(logicalDevice, profile))
+                {
+                    logicalSwapchain->fgInitFailed = true;
+                }
+                else if (!createEnabled)
+                {
+                    // created before the engine was usable: only a recreation
+                    // through the create hook can add the usage bit
+                    requestRecreate();
+                }
+                else if (waitingForFifo)
+                {
+                    if (logicalSwapchain->fg)
+                        retireEngine();
+                    requestRecreate();
+                }
+                else if (logicalSwapchain->fg
+                         && (!sameEngine || (logicalSwapchain->fgStale && !logicalSwapchain->fgInitFailed)))
+                {
+                    // Multiplier, flow scale, performance mode or precision
+                    // changed, or FG came back on before the app recreated:
+                    // none of it depends on the swapchain, so the engine is
+                    // rebuilt in place. Relying on the app to recreate on
+                    // SUBOPTIMAL left FG off for good in games that ignore it.
+                    Logger::info("FG: settings changed; rebuilding the engine in place");
+                    retireEngine();
                 }
                 else if (logicalSwapchain->fg
                          && (logicalSwapchain->fg->hostLost() || logicalSwapchain->fg->warmupFailed()))
@@ -4548,56 +4766,73 @@ namespace VKIntox
                         logicalSwapchain->fgChangeLogged = true;
                         Logger::err("FG: host lost or warmup failed; frame generation is disabled until settings change");
                     }
-                    if (!sameEngine)
-                        requestRecreate();
                 }
-                else if (!FrameGen::FgSwapchain::active(logicalDevice, profile))
+                else if (!logicalSwapchain->fg && logicalSwapchain->fgInitFailed
+                         && !sameEngineProfile(logicalSwapchain->fgProfile, profile))
                 {
-                    logicalSwapchain->fgInitFailed = true;
+                    // the last attempt failed with other settings: retry
+                    logicalSwapchain->fgInitFailed = false;
                 }
-                else if (!createEnabled || (logicalSwapchain->fg && !sameEngine))
+
+                if (profile.enabled && createEnabled && !waitingForFifo
+                    && logicalSwapchain->fgRecreateRequested)
                 {
-                    // Configuration changes cross a swapchain boundary. The
-                    // application's recreation retires the old engine without
-                    // a present-thread QueueWaitIdle or mid-frame reset.
-                    if (logicalSwapchain->fg)
-                        logicalSwapchain->fgStale = true;
-                    requestRecreate();
+                    // the app did not recreate: stop asking and run on CPU
+                    // pacing instead of leaving FG off
+                    Logger::warn("FG: the app did not recreate its swapchain; generating without vsync pacing");
+                    logicalSwapchain->fgRecreateRequested = false;
                 }
-                else if (!logicalSwapchain->fg && !logicalSwapchain->fgInitFailed
-                         && (logicalSwapchain->fgPresentCount >= 30
-                             || (logicalSwapchain->imageExtent.width >= 640
-                                 && logicalSwapchain->imageExtent.height >= 360)))
+
+                if (profile.enabled && createEnabled && !waitingForFifo
+                    && !logicalSwapchain->fg && !logicalSwapchain->fgBuild && !logicalSwapchain->fgInitFailed
+                    && (logicalSwapchain->fgPresentCount >= 30
+                        || (logicalSwapchain->imageExtent.width >= 640
+                            && logicalSwapchain->imageExtent.height >= 360))
+                    && FrameGen::FgSwapchain::active(logicalDevice, profile))
                 {
+                    auto build = std::make_unique<LogicalSwapchain::FgBuild>();
+                    build->profile = profile;
+                    LogicalSwapchain::FgBuild* state = build.get();
+                    LogicalSwapchain* target = logicalSwapchain.get();
                     try
                     {
-                        logicalSwapchain->fg = std::make_unique<FrameGen::FgSwapchain>(
-                            logicalDevice, logicalSwapchain.get(), profile);
-                        logicalSwapchain->fgProfile = profile;
+                        build->thread = std::thread([state, logicalDevice, target] {
+                            try
+                            {
+                                state->result = std::make_unique<FrameGen::FgSwapchain>(
+                                    logicalDevice, target, state->profile);
+                            }
+                            catch (const std::exception& e)
+                            {
+                                state->error = e.what();
+                            }
+                            catch (...)
+                            {
+                                state->error = "unknown error";
+                            }
+                            state->done.store(true, std::memory_order_release);
+                        });
+                        logicalSwapchain->fgBuild = std::move(build);
                     }
                     catch (const std::exception& e)
                     {
-                        Logger::err("FG: init failed, frame generation stays off until the next settings change: "
-                                    + std::string(e.what()));
+                        Logger::err(std::string("FG: could not start the engine build: ") + e.what());
                         logicalSwapchain->fgInitFailed = true;
+                        logicalSwapchain->fgProfile = profile;
                     }
                 }
 
                 if (logicalSwapchain->fg && profile.enabled
                     && !logicalSwapchain->fgStale && !logicalSwapchain->fgRecreateRequested)
                 {
-                    const bool fifo = FrameGen::presentModeQueuesEveryFrame(logicalSwapchain->presentMode);
-                    // DXVK and others switch present modes per present through
-                    // swapchain_maintenance1; keep them on FIFO while generating.
-                    if (fifo && profile.forceVsync)
-                        FrameGen::forceFifoInPresentChain(pPresentInfo);
+                    // The app's present mode is kept; generated frames are
+                    // paced by the FG presenter, so no forced FIFO and no
+                    // repeated swapchain recreation request.
                     const VkResult fgResult = logicalSwapchain->fg->present(
                         logicalDevice, logicalSwapchain.get(),
                         pPresentInfo->pImageIndices[0],
                         queue, presentSemaphores.back(), fgSourceImage, fgSourceLayout, fgSourceReady,
                         fgReplayOverlay, pPresentInfo);
-                    // Translation-layer hosts rebuild their drawable ring on
-                    // SUBOPTIMAL; the swapchain still presents, so keep it.
                     if (fgResult == VK_SUBOPTIMAL_KHR && isTranslationLayerHost())
                         return VK_SUCCESS;
                     return fgResult;
