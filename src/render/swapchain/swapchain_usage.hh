@@ -20,6 +20,11 @@ namespace VKIntox
     {
         uint64_t requestedUsage = createInfo.imageUsage;
         bool hasExtendedUsage = false;
+        // The image-usage-flags-2 struct is missing from the older
+        // Vulkan-Headers used by some distro and Nix builds. Fall back to the
+        // core imageUsage path there; an application built without the same
+        // headers cannot put this struct in the pNext chain either.
+#ifdef VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR
         for (const VkBaseInStructure* next = reinterpret_cast<const VkBaseInStructure*>(createInfo.pNext);
              next != nullptr; next = next->pNext)
         {
@@ -30,6 +35,7 @@ namespace VKIntox
                 break;
             }
         }
+#endif
 
         const bool protectedSwapchain = (createInfo.flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) != 0;
         const bool sharedPresent = createInfo.presentMode == VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR
