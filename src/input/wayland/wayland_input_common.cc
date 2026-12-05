@@ -358,6 +358,39 @@ namespace VKIntox
                 valid.push_back(rects[i]);
         }
 
+        // With no hitboxes there is nothing to block. Keeping the transparent
+        // buffer attached leaves a live subsurface over the game, which stalls
+        // Sober's WSI: the compositor stops sending frame callbacks and the
+        // render thread parks in the driver on tab-out. Detach it until the
+        // overlay comes back.
+        if (valid.empty())
+        {
+            inputSurfaceX = 0.0f;
+            inputSurfaceY = 0.0f;
+            if (!inputSurfaceRects.empty() || attachedInputBuffer)
+            {
+                inputSurfaceRects.clear();
+                if (inputRegion)
+                {
+                    wl_region_destroy(inputRegion);
+                    inputRegion = wl_compositor_create_region(compositor);
+                }
+                if (inputRegion)
+                    wl_surface_set_input_region(inputSurface, inputRegion);
+                if (attachedInputBuffer)
+                {
+                    wl_surface_attach(inputSurface, nullptr, 0, 0);
+                    attachedInputBuffer = nullptr;
+                    Logger::debug("Wayland: capture surface detached (no overlay hitboxes)");
+                }
+                wl_surface_commit(inputSurface);
+                if (wl_display* display = getWaylandDisplay())
+                    wl_display_flush(display);
+                destroyInputBuffer();
+            }
+            return;
+        }
+
         // the overlay calls this every frame; only churn the compositor when the
         // hitbox set actually changes.
         if (valid == inputSurfaceRects)
@@ -370,20 +403,6 @@ namespace VKIntox
         inputRegion = wl_compositor_create_region(compositor);
         if (!inputRegion)
             return;
-
-        if (valid.empty())
-        {
-            inputSurfaceX = 0.0f;
-            inputSurfaceY = 0.0f;
-            wl_surface_set_input_region(inputSurface, inputRegion); // empty => pass-through
-            // Keep the (fully transparent) buffer attached. Detaching unmaps
-            // the surface, and an unmapped surface loses pointer focus until
-            // the user re-enters; on Sober that reads as a frozen cursor.
-            wl_surface_commit(inputSurface);
-            if (wl_display* display = getWaylandDisplay())
-                wl_display_flush(display);
-            return;
-        }
 
         // the capture surface is one rectangle, so cover the bounding box of
         // every hitbox and add each one to the region. popups stick out past the
