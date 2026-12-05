@@ -355,7 +355,15 @@ namespace VKIntox
         // the layer tears down rather than racing process exit.
         AsyncWriter::instance().waitForIdle();
 
-        logicalDevice->vkd.QueueWaitIdle(logicalDevice->queue);
+        // The old inline vkQueueWaitIdle could park forever on a tabbed-out
+        // game whose last present is stuck in the compositor. The device is
+        // going away anyway, so leak the overlay's handles rather than hold the
+        // layer's global lock for an unbounded wait.
+        if (!waitQueueIdleBounded(logicalDevice, "overlay teardown", 250))
+        {
+            Logger::warn("overlay teardown: queue still busy; leaking overlay resources");
+            return;
+        }
 
         // Clean up Wayland resources before destroying the event queue
         if (isWayland())

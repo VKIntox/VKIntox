@@ -1070,7 +1070,8 @@ namespace VKIntox::Hud
                 [vkd = device->vkd, deviceHandle = device->device, compatible]() {
                     if (compatible != VK_NULL_HANDLE)
                         vkd.DestroyRenderPass(deviceHandle, compatible, nullptr);
-                });
+                },
+                device);
         }
     }
 }

@@ -131,6 +131,10 @@ namespace VKIntox
         std::unordered_map<VkImage, DepthImageMetadata> depthImageMetadata;
         std::unordered_map<VkImageView, DepthState> depthViewStates;
         std::unordered_map<VkImageView, DepthSnapshotTarget> snapshotTargetViewStates;
+        // render pass -> depth attachment final layout. Per device: an embedded
+        // webview has its own render passes and can reuse the same handle value
+        // in a different device.
+        std::unordered_map<VkRenderPass, VkImageLayout> renderPassDepthFinalLayouts;
         std::unordered_map<VkFramebuffer, DepthState> framebufferDepthStates;
         std::unordered_map<VkFramebuffer, DepthSnapshotTarget> framebufferSnapshotTargets;
         // Fake swapchain images are handed to the application as if they were
@@ -212,6 +216,11 @@ namespace VKIntox
         // re-enable effects after a panic.
         std::atomic<bool> softDisabled{false};
         bool primaryInstance = true;
+        // Secondary instances (webviews, helper renderers) must not have their
+        // depth images, render passes or command buffers touched at all. The
+        // swapchain passthrough alone is not enough: depth instrumentation runs
+        // during recording and was still mutating webview state.
+        bool effectsEnabled = true;
     };
 } // namespace VKIntox
 

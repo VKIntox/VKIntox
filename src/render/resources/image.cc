@@ -226,7 +226,7 @@ namespace VKIntox
                 vkd.FreeCommandBuffers(device, pool, 1, &cb);
                 vkd.DestroyBuffer(device, buf, nullptr);
                 vkd.FreeMemory(device, mem, nullptr);
-            });
+            }, logicalDevice);
             return;
         }
 
@@ -325,7 +325,7 @@ namespace VKIntox
             VkCommandBuffer cb = commandBuffer;
             DeferredDestroyQueue::instance().push(DestroyPhase::Resource, [vkd, device, pool, cb] {
                 vkd.FreeCommandBuffers(device, pool, 1, &cb);
-            });
+            }, logicalDevice);
             return;
         }
 

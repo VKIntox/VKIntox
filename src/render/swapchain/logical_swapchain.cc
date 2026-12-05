@@ -16,7 +16,11 @@ namespace VKIntox
             // the idle times out, freeing anything here is a use-after-free, so
             // leaking this swapchain is the survivable trade.
             Logger::info("[DESTROY-TRACE] LogicalSwapchain::destroy: QueueWaitIdle");
-            if (!waitQueueIdleBounded(logicalDevice, "swapchain destroy"))
+            // A tabbed-out game can have its last present parked in the
+            // compositor. Never sit on that for the full 4 second budget while
+            // holding globalLock; leak the swapchain instead and let the next
+            // safe point retire it.
+            if (!waitQueueIdleBounded(logicalDevice, "swapchain destroy", 250))
             {
                 Logger::warn("[DESTROY-TRACE] swapchain destroy idle timed out; leaving this swapchain's resources alone");
                 return false;
@@ -48,7 +52,7 @@ namespace VKIntox
             // later teardown -- which, if the process exits first, is a straight
             // leak of every object the effect owned. The queue wait above is what
             // makes this the legal moment to run them.
-            DeferredDestroyQueue::instance().flush();
+            DeferredDestroyQueue::instance().flush(logicalDevice);
 
             Hud::destroy(this);
             destroyDepthResolveResources(this);

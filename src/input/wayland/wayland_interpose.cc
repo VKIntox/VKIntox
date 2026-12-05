@@ -829,6 +829,13 @@ wl_proxy* wl_proxy_marshal_array_flags(struct wl_proxy* proxy,
         {
             if (opcode == 6) // commit
             {
+                // Only gate the game's own surface. GTK/WebKit and other
+                // helpers put their surfaces on the same display; holding their
+                // commits behind an open game syncobj sequence freezes them.
+                wl_surface* gameSurface = VKIntox::getWaylandSurface();
+                if (gameSurface == nullptr || proxy != reinterpret_cast<struct wl_proxy*>(gameSurface))
+                    return real(proxy, opcode, iface, version, flags, args);
+
                 const uint32_t id = wl_proxy_get_id(proxy);
                 VKIntox::WaylandSyncobjGate::beginCommit(id);
                 struct wl_proxy* result = real(proxy, opcode, iface, version, flags, args);
