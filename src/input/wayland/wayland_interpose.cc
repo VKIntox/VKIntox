@@ -326,6 +326,8 @@ static bool handlePointerMotion(void* proxy, double sx, double sy)
 static bool handlePointerButton(void* proxy, uint32_t button, uint32_t state)
 {
     const bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (!pressed)
+        VKIntox::noteWaylandWindowOperationEnd();
     VKIntox::mirrorButtonState(button, pressed);
 
     PointerInputState* sp = pointerState(proxy);
@@ -855,9 +857,16 @@ wl_proxy* wl_proxy_marshal_array_flags(struct wl_proxy* proxy,
     //   5: move
     //   6: resize
     const char* cls = wl_proxy_get_class(proxy);
-    if (pointerBlocked() && cls && std::strcmp(cls, "xdg_toplevel") == 0 &&
-        (opcode == 4 || opcode == 5 || opcode == 6))
+    if (cls && std::strcmp(cls, "xdg_toplevel") == 0 && (opcode == 5 || opcode == 6))
     {
+        // 5 = move, 6 = resize. Let the compositor take the pointer; the
+        // capture surface is suspended until the drag ends.
+        VKIntox::noteWaylandWindowOperation();
+    }
+    if (pointerBlocked() && cls && std::strcmp(cls, "xdg_toplevel") == 0 && opcode == 4)
+    {
+        // show_window_menu is the only toplevel request that would leave the
+        // overlay under a compositor popup; move/resize must pass through.
         return nullptr;
     }
 
