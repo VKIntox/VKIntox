@@ -433,7 +433,8 @@ namespace VKIntox
     }
 
     static Window g_focusWindow = 0;
-    static Window g_focusParent = 0;
+    static Window g_focusRestore = 0;
+    static bool g_overlayPointerGrab = false;
 
     void x11SetOverlayFocus(bool active)
     {
@@ -442,46 +443,65 @@ namespace VKIntox
 
         if (active)
         {
-            const Window parent = (Window)x11GameWindow();
-            if (parent == 0)
+            const Window gameWindow = (Window)x11GameWindow();
+            if (gameWindow == 0)
                 return;
-            if (g_focusWindow && g_focusParent == parent)
+
+            // A root child, not a child of the game: SDL only reports focus
+            // loss for its own toplevel, and it is that FocusOut which makes
+            // it release the active pointer grab / relative-mouse raw mode.
+            if (!g_focusWindow)
             {
-                XSetInputFocus(g_display, g_focusWindow, RevertToParent, CurrentTime);
-                XFlush(g_display);
-                return;
+                XSetWindowAttributes attributes{};
+                attributes.override_redirect = True;
+                g_focusWindow = XCreateWindow(g_display, DefaultRootWindow(g_display),
+                                              0, 0, 1, 1, 0, CopyFromParent, InputOnly,
+                                              CopyFromParent, CWOverrideRedirect, &attributes);
+                if (g_focusWindow)
+                {
+                    XMapWindow(g_display, g_focusWindow);
+                    XFlush(g_display);
+                }
             }
 
             if (g_focusWindow)
-            {
-                XDestroyWindow(g_display, g_focusWindow);
-                g_focusWindow = 0;
-            }
+                XSetInputFocus(g_display, g_focusWindow, RevertToParent, CurrentTime);
+            g_focusRestore = gameWindow;
 
-            XSetWindowAttributes attributes{};
-            attributes.override_redirect = True;
-            g_focusWindow = XCreateWindow(g_display, parent, 0, 0, 1, 1, 0,
-                                          CopyFromParent, InputOnly, CopyFromParent,
-                                          CWOverrideRedirect, &attributes);
-            if (!g_focusWindow)
-                return;
-            g_focusParent = parent;
-            XMapWindow(g_display, g_focusWindow);
-            XSetInputFocus(g_display, g_focusWindow, RevertToParent, CurrentTime);
+            // Once focus loss has released the game's grab, take the pointer
+            // ourselves. Raw XI2 events still reach the overlay's own listener;
+            // the game no longer gets core buttons or motion.
+            if (!g_overlayPointerGrab)
+            {
+                const int status = XGrabPointer(g_display, g_focusWindow ? g_focusWindow : gameWindow,
+                                                False,
+                                                ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                                                GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+                if (status == GrabSuccess)
+                {
+                    g_overlayPointerGrab = true;
+                    Logger::debug("X11 input: overlay pointer grab on");
+                }
+            }
             XFlush(g_display);
             return;
         }
 
+        if (g_overlayPointerGrab)
+        {
+            XUngrabPointer(g_display, CurrentTime);
+            g_overlayPointerGrab = false;
+            Logger::debug("X11 input: overlay pointer grab off");
+        }
+        if (g_focusRestore)
+            XSetInputFocus(g_display, g_focusRestore, RevertToParent, CurrentTime);
         if (g_focusWindow)
         {
-            const Window restore = g_focusParent ? g_focusParent : (Window)x11GameWindow();
-            if (restore)
-                XSetInputFocus(g_display, restore, RevertToParent, CurrentTime);
             XDestroyWindow(g_display, g_focusWindow);
             g_focusWindow = 0;
-            g_focusParent = 0;
-            XFlush(g_display);
         }
+        g_focusRestore = 0;
+        XFlush(g_display);
     }
 
     bool x11GrabActive()
