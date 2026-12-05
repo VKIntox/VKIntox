@@ -92,6 +92,27 @@ static bool pointerBlocked()
                                      (float)g_lastPointerY.load(std::memory_order_acquire));
 }
 
+// GTK/WebKit install their own keyboard/pointer listeners on the same display.
+// They are not the game's input stream, and wrapping them feeds WebKit keymaps
+// into the game's xkb context. When the game's input has been cleaned up, a
+// late keymap then dereferences a dead context and takes the process down.
+// Leave foreign toolkit proxies alone; SDL/GLFW game listeners still wrap.
+static bool foreignToolkitCallback(void* callback)
+{
+    if (!callback)
+        return false;
+
+    Dl_info info{};
+    if (dladdr(callback, &info) == 0 || !info.dli_fname)
+        return false;
+
+    const char* name = std::strrchr(info.dli_fname, '/');
+    name = name ? name + 1 : info.dli_fname;
+    return std::strncmp(name, "libgtk-", 7) == 0
+        || std::strncmp(name, "libgdk-", 7) == 0
+        || std::strncmp(name, "libwebkit", 9) == 0;
+}
+
 // ── Game listener storage ────────────────────────────────────────────────────
 
 // Per-proxy data for wrapped game listeners. We store the game's original
@@ -759,6 +780,10 @@ int wl_proxy_add_listener(struct wl_proxy* proxy,
         auto* gameListener = (const wl_pointer_listener*)implementation;
         auto* ptr = (wl_pointer*)proxy;
 
+        if (foreignToolkitCallback(reinterpret_cast<void*>(gameListener->enter))
+            || foreignToolkitCallback(reinterpret_cast<void*>(gameListener->motion)))
+            return real(proxy, implementation, data);
+
         {
             std::lock_guard<std::mutex> lock(gameDataMutex);
             GamePointerData gpd;
@@ -775,6 +800,10 @@ int wl_proxy_add_listener(struct wl_proxy* proxy,
     {
         auto* gameListener = (const wl_keyboard_listener*)implementation;
         auto* kb = (wl_keyboard*)proxy;
+
+        if (foreignToolkitCallback(reinterpret_cast<void*>(gameListener->keymap))
+            || foreignToolkitCallback(reinterpret_cast<void*>(gameListener->key)))
+            return real(proxy, implementation, data);
 
         {
             std::lock_guard<std::mutex> lock(gameDataMutex);
@@ -967,6 +996,9 @@ int wl_proxy_add_dispatcher(struct wl_proxy* proxy,
     {
         auto* ptr = static_cast<wl_proxy*>(proxy);
 
+        if (foreignToolkitCallback(reinterpret_cast<void*>(dispatcher_func)))
+            return real(proxy, dispatcher_func, dispatcher_data, data);
+
         {
             std::lock_guard<std::mutex> lock(gameDataMutex);
             GamePointerDispatcherData gpd;
@@ -982,6 +1014,9 @@ int wl_proxy_add_dispatcher(struct wl_proxy* proxy,
     if (std::strcmp(cls, "wl_keyboard") == 0)
     {
         auto* kb = static_cast<wl_proxy*>(proxy);
+
+        if (foreignToolkitCallback(reinterpret_cast<void*>(dispatcher_func)))
+            return real(proxy, dispatcher_func, dispatcher_data, data);
 
         {
             std::lock_guard<std::mutex> lock(gameDataMutex);

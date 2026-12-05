@@ -10,11 +10,12 @@ namespace VKIntox
 {
     DeferredDestroyQueue& DeferredDestroyQueue::instance()
     {
-        // function-local static rather than a namespace-scope object: the queue is
-        // touched from static destructors during layer teardown, and a global would
-        // already be destroyed by then, which is the classic exit-time-order fiasco
-        static DeferredDestroyQueue queue;
-        return queue;
+        // Intentionally leaked. deviceMap is a namespace-scope static whose
+        // destructor runs after a function-local queue would have been destroyed;
+        // ImGuiOverlay::~ImGuiOverlay still pushes releases from there, which
+        // corrupts the heap. The queue must outlive every static destructor.
+        static DeferredDestroyQueue* queue = new DeferredDestroyQueue();
+        return *queue;
     }
 
     void DeferredDestroyQueue::push(DestroyPhase phase, std::function<void()> release, LogicalDevice* owner)

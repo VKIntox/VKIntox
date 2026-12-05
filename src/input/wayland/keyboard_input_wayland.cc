@@ -126,6 +126,16 @@ namespace VKIntox
         }
 
         std::lock_guard<std::mutex> lock(keyboardMutex);
+        if (!xkbCtx)
+        {
+            // A foreign toolkit can deliver a keymap after the game's input has
+            // been cleaned up. There is no context to compile it with, and
+            // xkbcommon dereferences it unconditionally.
+            munmap(mapStr, size);
+            if (ownsFd)
+                close(fd);
+            return;
+        }
         if (xkbState)
         {
             xkb_state_unref(xkbState);
