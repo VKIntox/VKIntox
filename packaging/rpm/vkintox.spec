@@ -49,6 +49,7 @@ and an in-game Material 3 overlay, for Wayland and X11.
 
 %files
 %{_libdir}/libvkintox.so
+%{_libdir}/libvkintox_portal.so
 %{_bindir}/vkintox-run
 %{_bindir}/vkintox-shader-check
 %{_datadir}/vulkan/implicit_layer.d/VKIntox.json
