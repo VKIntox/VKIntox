@@ -2529,7 +2529,9 @@ namespace VKIntox
         VkResult fenceResult = logicalDevice->vkd.WaitForFences(logicalDevice->device, 1, &fence, VK_TRUE, timeoutNs);
         if (fenceResult == VK_TIMEOUT)
         {
-            Logger::warn("ImGui fence wait timed out for image " + std::to_string(imageIndex));
+            Logger::warn("ImGui fence wait timed out for image " + std::to_string(imageIndex)
+                         + " (tid=" + std::to_string(currentThreadId()) + ")");
+            dumpSubmitJournal(logicalDevice, "ImGui fence wait timed out");
             return VK_NULL_HANDLE;
         }
         if (fenceResult != VK_SUCCESS)

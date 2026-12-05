@@ -1,6 +1,11 @@
 #include "render/device/vk_handle.hh"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <pthread.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include "util/logger.hh"
 #include "render/device/logical_device.hh"
@@ -8,6 +13,17 @@
 
 namespace VKIntox
 {
+    uint32_t currentThreadId()
+    {
+        return static_cast<uint32_t>(syscall(SYS_gettid));
+    }
+
+    static uint64_t queueActivityMs()
+    {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
     DeferredDestroyQueue& DeferredDestroyQueue::instance()
     {
         // Intentionally leaked. deviceMap is a namespace-scope static whose
@@ -108,11 +124,13 @@ namespace VKIntox
         if (!logicalDevice)
             return;
 
+        std::lock_guard<std::mutex> lock(logicalDevice->queueSubmitMutex);
         const uint64_t seq = logicalDevice->submitJournalSeq.fetch_add(1, std::memory_order_relaxed);
         auto& entry = logicalDevice->submitJournal[seq % LogicalDevice::kSubmitJournalSize];
         entry.seq             = seq;
         entry.kind            = kind;
         entry.imageIndex      = imageIndex;
+        entry.tid             = currentThreadId();
         entry.waitSemaphore   = waitSemaphore;
         entry.signalSemaphore = signalSemaphore;
         entry.fence           = fence;
@@ -124,6 +142,8 @@ namespace VKIntox
         if (!logicalDevice)
             return VK_ERROR_DEVICE_LOST;
 
+        logicalDevice->lastQueueActivityMs.store(queueActivityMs(), std::memory_order_relaxed);
+        logicalDevice->lastQueueSubmitTid.store(currentThreadId(), std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(logicalDevice->queueSubmitMutex);
         return logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
     }
@@ -134,8 +154,86 @@ namespace VKIntox
         if (!logicalDevice)
             return VK_ERROR_DEVICE_LOST;
 
+        logicalDevice->lastQueueActivityMs.store(queueActivityMs(), std::memory_order_relaxed);
+        logicalDevice->lastQueuePresentMs.store(queueActivityMs(), std::memory_order_relaxed);
+        logicalDevice->lastQueuePresentTid.store(currentThreadId(), std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(logicalDevice->queueSubmitMutex);
         return logicalDevice->vkd.QueuePresentKHR(queue, pPresentInfo);
+    }
+
+    void dumpSubmitJournal(LogicalDevice* logicalDevice, const char* reason)
+    {
+        if (!logicalDevice)
+            return;
+
+        LogicalDevice::SubmitJournalEntry entries[LogicalDevice::kSubmitJournalSize];
+        uint32_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(logicalDevice->queueSubmitMutex);
+            const uint64_t journalSeq = logicalDevice->submitJournalSeq.load(std::memory_order_relaxed);
+            count = journalSeq < LogicalDevice::kSubmitJournalSize
+                ? static_cast<uint32_t>(journalSeq) : LogicalDevice::kSubmitJournalSize;
+            for (uint32_t i = 0; i < count; i++)
+                entries[i] = logicalDevice->submitJournal[(journalSeq - count + i) % LogicalDevice::kSubmitJournalSize];
+        }
+
+        Logger::warn("submit journal (" + std::string(reason ? reason : "unspecified")
+                     + "), newest last (" + std::to_string(count) + " entries):");
+        for (uint32_t i = 0; i < count; i++)
+        {
+            const auto& entry = entries[i];
+            Logger::warn("  #" + std::to_string(entry.seq)
+                         + " " + std::string(entry.kind ? entry.kind : "?")
+                         + " tid=" + std::to_string(entry.tid)
+                         + " img=" + std::to_string(entry.imageIndex)
+                         + " wait=" + convertToString(entry.waitSemaphore)
+                         + " signal=" + convertToString(entry.signalSemaphore)
+                         + " fence=" + convertToString(entry.fence));
+        }
+    }
+
+    void startQueueWatchdog(LogicalDevice* logicalDevice)
+    {
+        if (!logicalDevice || logicalDevice->queueWatchdog.joinable())
+            return;
+        if (!std::getenv("VKINTOX_QUEUE_WATCHDOG") && !Logger::isLevelEnabled(LogLevel::Debug))
+            return;
+
+        logicalDevice->queueWatchdog = std::thread([logicalDevice] {
+            pthread_setname_np(pthread_self(), "VKIntoxWatch");
+            bool dumped = false;
+            while (!logicalDevice->queueWatchdogStop.load(std::memory_order_acquire))
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                const uint64_t now = queueActivityMs();
+                const uint64_t activity = logicalDevice->lastQueueActivityMs.load(std::memory_order_relaxed);
+                const uint64_t present = logicalDevice->lastQueuePresentMs.load(std::memory_order_relaxed);
+                if (activity == 0 || present == 0)
+                    continue;
+                if (now - activity < 3000)
+                {
+                    dumped = false;
+                    continue;
+                }
+                // An idle menu is not a freeze: only report while the process
+                // was presenting recently.
+                if (now - present > 15000 || dumped)
+                    continue;
+                dumped = true;
+                Logger::warn("queue watchdog: no submit or present for " + std::to_string(now - activity)
+                             + "ms (last submit tid=" + std::to_string(logicalDevice->lastQueueSubmitTid.load(std::memory_order_relaxed))
+                             + ", last present tid=" + std::to_string(logicalDevice->lastQueuePresentTid.load(std::memory_order_relaxed)) + ")");
+                dumpSubmitJournal(logicalDevice, "queue watchdog");
+            }
+        });
+    }
+
+    void stopQueueWatchdog(LogicalDevice* logicalDevice)
+    {
+        if (!logicalDevice || !logicalDevice->queueWatchdog.joinable())
+            return;
+        logicalDevice->queueWatchdogStop.store(true, std::memory_order_release);
+        logicalDevice->queueWatchdog.join();
     }
 
     bool waitQueueIdleBounded(LogicalDevice* logicalDevice, const char* reason, uint32_t timeoutMs)
@@ -182,21 +280,7 @@ namespace VKIntox
                      + (reason ? reason : "unspecified")
                      + "; a submission that never completes is holding the queue");
 
-        // the batches the queue might be stuck on, oldest first
-        const uint64_t journalSeq = logicalDevice->submitJournalSeq.load(std::memory_order_relaxed);
-        const uint32_t journalCount = journalSeq < LogicalDevice::kSubmitJournalSize
-            ? static_cast<uint32_t>(journalSeq) : LogicalDevice::kSubmitJournalSize;
-        Logger::warn("submit journal, newest last (" + std::to_string(journalCount) + " entries):");
-        for (uint32_t i = 0; i < journalCount; i++)
-        {
-            const auto& entry = logicalDevice->submitJournal[(journalSeq - journalCount + i) % LogicalDevice::kSubmitJournalSize];
-            Logger::warn("  #" + std::to_string(entry.seq)
-                         + " " + std::string(entry.kind ? entry.kind : "?")
-                         + " img=" + std::to_string(entry.imageIndex)
-                         + " wait=" + convertToString(entry.waitSemaphore)
-                         + " signal=" + convertToString(entry.signalSemaphore)
-                         + " fence=" + convertToString(entry.fence));
-        }
+        dumpSubmitJournal(logicalDevice, reason);
         return false;
     }
 

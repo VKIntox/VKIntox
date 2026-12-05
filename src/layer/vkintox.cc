@@ -2570,8 +2570,16 @@ namespace VKIntox
         logicalDevice->effectsEnabled = logicalDevice->primaryInstance && !processIsPassthrough();
         deviceMap[GetKey(*pDevice)] = logicalDevice;
         republishDeviceDirectoryLocked();
+        startQueueWatchdog(logicalDevice.get());
 
         return VK_SUCCESS;
+    }
+
+    LogicalDevice::~LogicalDevice()
+    {
+        queueWatchdogStop.store(true, std::memory_order_release);
+        if (queueWatchdog.joinable())
+            queueWatchdog.join();
     }
 
     void VKAPI_CALL VKIntox_DestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator)
@@ -2590,6 +2598,7 @@ namespace VKIntox
             return;
         }
         LogicalDevice* logicalDevice = devIt->second.get();
+        stopQueueWatchdog(logicalDevice);
 
         // Last chance to release anything still queued: once the device below is
         // destroyed, calling Vulkan against it is undefined behaviour, so the
@@ -3291,7 +3300,8 @@ namespace VKIntox
                                                        const VkSubmitInfo* pSubmits,
                                                        VkFence fence)
     {
-        VKINTOX_LOG_TRACE([&](std::string& s) { s = "vkQueueSubmit queue=" + convertToString(queue)
+        VKINTOX_LOG_TRACE([&](std::string& s) { s = "vkQueueSubmit tid=" + std::to_string(currentThreadId())
+                      + " queue=" + convertToString(queue)
                       + " submits=" + std::to_string(submitCount)
                       + " fence=" + convertToString(fence); });
         if (pSubmits && Logger::isLevelEnabled(LogLevel::Trace))
@@ -3689,7 +3699,8 @@ namespace VKIntox
     {
         if (pPresentInfo && Logger::isLevelEnabled(LogLevel::Trace))
         {
-            Logger::trace("vkQueuePresentKHR queue=" + convertToString(queue)
+            Logger::trace("vkQueuePresentKHR tid=" + std::to_string(currentThreadId())
+                          + " queue=" + convertToString(queue)
                           + " swapchains=" + std::to_string(pPresentInfo->swapchainCount)
                           + " waits=" + std::to_string(pPresentInfo->waitSemaphoreCount));
             for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i)

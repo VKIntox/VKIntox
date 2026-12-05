@@ -2,6 +2,7 @@
 #define LOGICAL_DEVICE_HPP_INCLUDED
 #include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 #include <memory>
 #include <unordered_map>
@@ -199,6 +200,7 @@ namespace VKIntox
             uint64_t    seq             = 0;
             const char* kind            = nullptr;
             uint32_t    imageIndex      = 0;
+            uint32_t    tid             = 0;
             VkSemaphore waitSemaphore   = VK_NULL_HANDLE;
             VkSemaphore signalSemaphore = VK_NULL_HANDLE;
             VkFence     fence           = VK_NULL_HANDLE;
@@ -206,6 +208,18 @@ namespace VKIntox
         static constexpr uint32_t kSubmitJournalSize = 32;
         SubmitJournalEntry    submitJournal[kSubmitJournalSize];
         std::atomic<uint64_t> submitJournalSeq{0};
+
+        // Optional queue watchdog (debug log level or VKINTOX_QUEUE_WATCHDOG=1):
+        // dumps the submit journal when submits/presents stop for a few seconds.
+        // This is how a tab-out freeze reports the semaphore chain it is stuck on.
+        std::thread           queueWatchdog;
+        std::atomic<bool>     queueWatchdogStop{false};
+        std::atomic<uint64_t> lastQueueActivityMs{0};
+        std::atomic<uint64_t> lastQueuePresentMs{0};
+        std::atomic<uint32_t> lastQueueSubmitTid{0};
+        std::atomic<uint32_t> lastQueuePresentTid{0};
+
+        ~LogicalDevice();
 
         // A chain reload requested by the UI, deferred until every swapchain's
         // in-flight effect submissions have completed. Replaces the global

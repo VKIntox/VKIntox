@@ -166,6 +166,20 @@ namespace VKIntox
     void recordSubmittedBatch(LogicalDevice* logicalDevice, const char* kind, uint32_t imageIndex,
                               VkSemaphore waitSemaphore, VkSemaphore signalSemaphore, VkFence fence);
 
+    // Linux thread id of the calling thread, for correlating logs and /proc.
+    uint32_t currentThreadId();
+
+    // Dumps the last submitted batches (app, effect, overlay) with their wait
+    // and signal semaphores, so a queue that stops completing can be traced to
+    // the handoff that never arrives.
+    void dumpSubmitJournal(LogicalDevice* logicalDevice, const char* reason);
+
+    // Debug-level queue watchdog: dumps the journal when presents stop for a
+    // few seconds while the process was recently active. Started per device at
+    // debug log level or with VKINTOX_QUEUE_WATCHDOG=1.
+    void startQueueWatchdog(LogicalDevice* logicalDevice);
+    void stopQueueWatchdog(LogicalDevice* logicalDevice);
+
 } // namespace VKIntox
 
 #endif // VK_HANDLE_HPP_INCLUDED
