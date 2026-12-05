@@ -4892,10 +4892,18 @@ namespace VKIntox
         if (fgNeedsRecreate && presentResult == VK_SUCCESS)
         {
             Logger::info("FG: requesting swapchain recreation to apply frame-generation settings");
-            // The same SUBOPTIMAL rebuild that starves Rosemary's drawables
-            // applies to this synthetic request; wait for a natural recreate.
+            // Translation-layer hosts rebuild their drawable ring on
+            // SUBOPTIMAL. Never leave the request armed when we hide it, or
+            // every present repeats the request and the overlay/effects
+            // flicker. Clear it and let FG run with the session's pool.
             if (isTranslationLayerHost())
+            {
+                for (const auto& sc : presentSwapchains)
+                    if (sc)
+                        sc->fgRecreateRequested = false;
+                Logger::warn("FG: suppressing the swapchain recreation request on a translation-layer host");
                 return VK_SUCCESS;
+            }
             return VK_SUBOPTIMAL_KHR;
         }
         return presentResult;
