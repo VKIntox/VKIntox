@@ -1272,8 +1272,11 @@ else
                 ;;
             arch)
                 # framegen builds before 0.3.0 fetched the MAKO package beside
-                # the layer outside pacman; the package owns those paths now
-                INSTALL_CMD=(pacman -U --noconfirm --overwrite '/usr/lib/mako-fg/*' "$ASSET_PATH")
+                # the layer outside pacman; the package owns those paths now.
+                # The portal module is newer than the 0.2.x package and can be
+                # left behind by a manual/source install, so claim it too.
+                INSTALL_CMD=(pacman -U --noconfirm --overwrite '/usr/lib/mako-fg/*' \
+                    --overwrite '/usr/lib/libvkintox_portal.so' "$ASSET_PATH")
                 ;;
         esac
         if ((EUID != 0)); then
