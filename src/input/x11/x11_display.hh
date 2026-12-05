@@ -34,15 +34,12 @@ namespace VKIntox
     // active=false to unmap everything.
     void x11UpdateInputShields(const InputRect* rects, int count, bool active);
 
-    // Cover the whole game window while the overlay is visible. This is the
-    // app-agnostic variant of the hitbox shields: it does not depend on the
-    // game reporting its hitboxes or on those coordinates being correct.
-    void x11SetFullWindowShield(bool active);
-
-    // Redirect core button events to the layer's connection while the overlay
-    // is visible. The shield handles the normal case; this also covers apps
-    // whose input window is not the surface window.
-    void x11SetPointerButtonGrab(bool active);
+    // Give keyboard/pointer focus to a layer-owned input window while the
+    // overlay is up. SDL, Wine and translation layers release their active
+    // pointer grabs on focus loss; without that, the game keeps receiving raw
+    // buttons and no window-level shield can stop it. Focus returns to the
+    // game window when the overlay closes.
+    void x11SetOverlayFocus(bool active);
 
     // Takes a server-side keyboard grab on the game window while the overlay
     // consumes keys (a text field or popup has focus), and releases it

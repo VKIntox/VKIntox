@@ -432,61 +432,56 @@ namespace VKIntox
         XFlush(g_display);
     }
 
-    void x11SetFullWindowShield(bool active)
+    static Window g_focusWindow = 0;
+    static Window g_focusParent = 0;
+
+    void x11SetOverlayFocus(bool active)
     {
         if (x11Display() == nullptr)
-            return;
-
-        const Window parent = (Window)x11GameWindow();
-        if (!active || parent == 0)
-        {
-            x11UpdateInputShields(nullptr, 0, false);
-            return;
-        }
-
-        XWindowAttributes attributes{};
-        if (!XGetWindowAttributes(g_display, parent, &attributes) ||
-            attributes.width <= 0 || attributes.height <= 0)
-            return;
-
-        InputRect whole{0.0f, 0.0f,
-                        static_cast<float>(attributes.width),
-                        static_cast<float>(attributes.height)};
-        x11UpdateInputShields(&whole, 1, true);
-    }
-
-    static bool g_pointerButtonGrabActive = false;
-
-    void x11SetPointerButtonGrab(bool active)
-    {
-        if (x11Display() == nullptr)
-            return;
-
-        const Window parent = (Window)x11GameWindow();
-        if (parent == 0)
-            return;
-
-        if (active == g_pointerButtonGrabActive)
             return;
 
         if (active)
         {
-            const int status = XGrabButton(g_display, AnyButton, AnyModifier, parent, False,
-                                           ButtonPressMask | ButtonReleaseMask,
-                                           GrabModeAsync, GrabModeAsync, None, None);
-            if (status != GrabSuccess)
+            const Window parent = (Window)x11GameWindow();
+            if (parent == 0)
+                return;
+            if (g_focusWindow && g_focusParent == parent)
             {
-                Logger::warn("X11 input: button grab failed (" + std::to_string(status) + ")");
+                XSetInputFocus(g_display, g_focusWindow, RevertToParent, CurrentTime);
+                XFlush(g_display);
                 return;
             }
-            g_pointerButtonGrabActive = true;
+
+            if (g_focusWindow)
+            {
+                XDestroyWindow(g_display, g_focusWindow);
+                g_focusWindow = 0;
+            }
+
+            XSetWindowAttributes attributes{};
+            attributes.override_redirect = True;
+            g_focusWindow = XCreateWindow(g_display, parent, 0, 0, 1, 1, 0,
+                                          CopyFromParent, InputOnly, CopyFromParent,
+                                          CWOverrideRedirect, &attributes);
+            if (!g_focusWindow)
+                return;
+            g_focusParent = parent;
+            XMapWindow(g_display, g_focusWindow);
+            XSetInputFocus(g_display, g_focusWindow, RevertToParent, CurrentTime);
+            XFlush(g_display);
+            return;
         }
-        else
+
+        if (g_focusWindow)
         {
-            XUngrabButton(g_display, AnyButton, AnyModifier, parent);
-            g_pointerButtonGrabActive = false;
+            const Window restore = g_focusParent ? g_focusParent : (Window)x11GameWindow();
+            if (restore)
+                XSetInputFocus(g_display, restore, RevertToParent, CurrentTime);
+            XDestroyWindow(g_display, g_focusWindow);
+            g_focusWindow = 0;
+            g_focusParent = 0;
+            XFlush(g_display);
         }
-        XFlush(g_display);
     }
 
     bool x11GrabActive()

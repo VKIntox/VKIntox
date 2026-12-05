@@ -83,7 +83,10 @@ namespace VKIntox
     // grab transition makes Wine drop the game's cursor capture.
     static void applyX11Blocking()
     {
-        x11SetKeyboardGrabState(blockingEnabled.load(std::memory_order_acquire) && overlayConsumingKeys());
+        // A modal overlay owns the keyboard; text-field focus is only the
+        // narrower Wayland signal. Keeping the grab off let game keybinds fire
+        // behind the shell.
+        x11SetKeyboardGrabState(blockingEnabled.load(std::memory_order_acquire) && overlayOwnsKeyboard());
     }
 
     // Wayland withholds on the game's own event stream, which costs it nothing
@@ -119,18 +122,15 @@ namespace VKIntox
         if (!isX11())
             return;
         const bool active = blockingEnabled.load(std::memory_order_acquire) && blocked.load(std::memory_order_acquire);
-        if (active)
+        x11SetOverlayFocus(active);
+
+        std::vector<InputRect> rects;
         {
-            // Block the whole window, not the published hitboxes. The game may
-            // scale, offset or reparent its window under a translation layer,
-            // so hitbox coordinates are not trustworthy there; a full shield
-            // still stops the core pointer events.
-            x11SetFullWindowShield(true);
-            x11SetPointerButtonGrab(true);
-            return;
+            std::lock_guard<std::mutex> lock(rectMutex);
+            rects = inputRects;
         }
-        x11SetPointerButtonGrab(false);
-        x11UpdateInputShields(nullptr, 0, false);
+        x11UpdateInputShields(active ? rects.data() : nullptr,
+                              active ? static_cast<int>(rects.size()) : 0, active);
     }
 
     void setInputRects(const InputRect* rects, int count)

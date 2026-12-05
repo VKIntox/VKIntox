@@ -38,8 +38,6 @@ namespace VKIntox
     static int inputShmFd = -1;
     static int inputBufferWidth = 0;
     static int inputBufferHeight = 0;
-    static int inputSurfaceExtentWidth = 0;
-    static int inputSurfaceExtentHeight = 0;
     static float inputSurfaceX = 0.0f;
     static float inputSurfaceY = 0.0f;
     // last published rect set, so an unchanged overlay doesn't churn the
@@ -269,15 +267,6 @@ namespace VKIntox
         return inputSurfaceY;
     }
 
-    void setWaylandInputSurfaceExtent(int width, int height)
-    {
-        if (width > 0 && height > 0)
-        {
-            inputSurfaceExtentWidth = width;
-            inputSurfaceExtentHeight = height;
-        }
-    }
-
     void setWaylandInputSurfaceRects(const InputRect* rects, int count)
     {
         if (!inputSurface)
@@ -312,24 +301,11 @@ namespace VKIntox
         }
 
         std::vector<InputRect> valid;
-        if (count > 0 && inputSurfaceExtentWidth > 0 && inputSurfaceExtentHeight > 0)
+        valid.reserve(count > 0 ? static_cast<size_t>(count) : 0);
+        for (int i = 0; i < count; ++i)
         {
-            // Whole-window capture while the overlay is up. Hitboxes from a
-            // translation layer are not trustworthy (scaled/offset window),
-            // and a single stable surface also avoids the enter/leave churn
-            // that made Sober's cursor stick.
-            valid.push_back(InputRect{0.0f, 0.0f,
-                                      static_cast<float>(inputSurfaceExtentWidth),
-                                      static_cast<float>(inputSurfaceExtentHeight)});
-        }
-        else
-        {
-            valid.reserve(count > 0 ? static_cast<size_t>(count) : 0);
-            for (int i = 0; i < count; ++i)
-            {
-                if (rects[i].width > 0.0f && rects[i].height > 0.0f)
-                    valid.push_back(rects[i]);
-            }
+            if (rects[i].width > 0.0f && rects[i].height > 0.0f)
+                valid.push_back(rects[i]);
         }
 
         // the overlay calls this every frame; only churn the compositor when the

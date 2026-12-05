@@ -2561,9 +2561,6 @@ namespace VKIntox
             logicalSwapchain->passthrough         = true;
             logicalSwapchain->format              = forwardCreateInfo.imageFormat;
             logicalSwapchain->imageExtent         = forwardCreateInfo.imageExtent;
-            if (isWayland())
-                setWaylandInputSurfaceExtent(static_cast<int>(forwardCreateInfo.imageExtent.width),
-                                             static_cast<int>(forwardCreateInfo.imageExtent.height));
             logicalSwapchain->imageCount          = 0;
             logicalSwapchain->useMutableFormat    = false;
             swapchainMap[*swapchain] = logicalSwapchain;
@@ -2652,9 +2649,6 @@ namespace VKIntox
         logicalSwapchain->logicalDevice      = logicalDevice;
         logicalSwapchain->swapchainCreateInfo = *pCreateInfo;
         logicalSwapchain->imageExtent         = modifiedCreateInfo.imageExtent;
-        if (isWayland())
-            setWaylandInputSurfaceExtent(static_cast<int>(modifiedCreateInfo.imageExtent.width),
-                                         static_cast<int>(modifiedCreateInfo.imageExtent.height));
         logicalSwapchain->format              = modifiedCreateInfo.imageFormat;
         logicalSwapchain->imageCount          = 0;
         logicalSwapchain->useMutableFormat    = useMutableFormat;
