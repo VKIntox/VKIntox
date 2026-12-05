@@ -39,6 +39,11 @@ namespace VKIntox
     // game reporting its hitboxes or on those coordinates being correct.
     void x11SetFullWindowShield(bool active);
 
+    // Redirect core button events to the layer's connection while the overlay
+    // is visible. The shield handles the normal case; this also covers apps
+    // whose input window is not the surface window.
+    void x11SetPointerButtonGrab(bool active);
+
     // Takes a server-side keyboard grab on the game window while the overlay
     // consumes keys (a text field or popup has focus), and releases it
     // otherwise. Only ever engaged there: a grab transition makes Wine read

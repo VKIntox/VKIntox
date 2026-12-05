@@ -126,8 +126,10 @@ namespace VKIntox
             // so hitbox coordinates are not trustworthy there; a full shield
             // still stops the core pointer events.
             x11SetFullWindowShield(true);
+            x11SetPointerButtonGrab(true);
             return;
         }
+        x11SetPointerButtonGrab(false);
         x11UpdateInputShields(nullptr, 0, false);
     }
 

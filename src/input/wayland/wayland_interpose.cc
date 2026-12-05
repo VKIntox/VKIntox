@@ -88,8 +88,9 @@ static std::atomic<double> g_lastPointerY{-1.0};
 
 static bool pointerBlocked()
 {
-    return VKIntox::isInputBlockedAt((float)g_lastPointerX.load(std::memory_order_acquire),
-                                     (float)g_lastPointerY.load(std::memory_order_acquire));
+    // Used by the keyboard gate and xdg_toplevel request filter, where there
+    // is no pointer proxy to classify. The overlay is modal while visible.
+    return VKIntox::isInputBlocked();
 }
 
 // GTK/WebKit install their own keyboard/pointer listeners on the same display.
@@ -236,6 +237,20 @@ static PointerInputState* pointerState(void* proxy)
     return it != pointerStates.end() ? &it->second : nullptr;
 }
 
+static bool pointerBlockedFor(void* proxy)
+{
+    // Block the whole game window while the overlay is visible, but never a
+    // foreign surface (GTK/WebKit windows, popups) that happens to share the
+    // display. The capture subsurface covers the game, so a pointer focus on
+    // it or on the game's own surface is the game's input.
+    const PointerInputState* state = pointerState(proxy);
+    const void* surface = state ? state->focusSurface : nullptr;
+    if (surface && surface != VKIntox::getWaylandSurface() && !isOverlaySurface(surface))
+        return false;
+    return VKIntox::isInputBlocked();
+}
+
+
 static void toGameCoords(const void* surface, double sx, double sy, double& gx, double& gy)
 {
     if (isOverlaySurface(surface))
@@ -303,7 +318,7 @@ static bool handlePointerMotion(void* proxy, double sx, double sy)
         return false;
     if (state->pressOwner == PressOwner::none && isOverlaySurface(surface))
         return false;
-    if (state->pressOwner == PressOwner::none && VKIntox::isInputBlockedAt((float)gx, (float)gy))
+    if (state->pressOwner == PressOwner::none && pointerBlockedFor(proxy))
         return false;
     return true;
 }
@@ -318,7 +333,7 @@ static bool handlePointerButton(void* proxy, uint32_t button, uint32_t state)
     {
         const void* surface = sp ? sp->focusSurface : nullptr;
         const bool overlayOwns = isOverlaySurface(surface)
-            || ((!sp || sp->pressOwner == PressOwner::none) && pointerBlocked());
+            || ((!sp || sp->pressOwner == PressOwner::none) && pointerBlockedFor(proxy));
         if (sp)
             sp->pressOwner = overlayOwns ? PressOwner::overlay : PressOwner::game;
         return !overlayOwns;
@@ -342,7 +357,7 @@ static bool pointerEventWithheld(void* proxy)
         if (isOverlaySurface(state->focusSurface))
             return true;
     }
-    return pointerBlocked();
+    return pointerBlockedFor(proxy);
 }
 
 static bool handlePointerAxis(void* proxy, uint32_t axis, double value)
@@ -780,10 +795,6 @@ int wl_proxy_add_listener(struct wl_proxy* proxy,
         auto* gameListener = (const wl_pointer_listener*)implementation;
         auto* ptr = (wl_pointer*)proxy;
 
-        if (foreignToolkitCallback(reinterpret_cast<void*>(gameListener->enter))
-            || foreignToolkitCallback(reinterpret_cast<void*>(gameListener->motion)))
-            return real(proxy, implementation, data);
-
         {
             std::lock_guard<std::mutex> lock(gameDataMutex);
             GamePointerData gpd;
@@ -995,9 +1006,6 @@ int wl_proxy_add_dispatcher(struct wl_proxy* proxy,
     if (std::strcmp(cls, "wl_pointer") == 0)
     {
         auto* ptr = static_cast<wl_proxy*>(proxy);
-
-        if (foreignToolkitCallback(reinterpret_cast<void*>(dispatcher_func)))
-            return real(proxy, dispatcher_func, dispatcher_data, data);
 
         {
             std::lock_guard<std::mutex> lock(gameDataMutex);

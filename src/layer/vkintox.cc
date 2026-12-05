@@ -858,6 +858,17 @@ namespace VKIntox
     // Detected game info (set once at init, used by overlay for profiles)
     static std::string detectedGameName;
 
+    // Rosemary/Roseline and Sober recreate their whole drawable ring on
+    // SUBOPTIMAL, and that rebuild is what starves next_drawable. SUBOPTIMAL is
+    // advisory: keep presenting the still-valid swapchain and let a real
+    // OUT_OF_DATE drive the recreate.
+    static bool isTranslationLayerHost()
+    {
+        return detectedGameName == "rosemary" || detectedGameName == "Rosemary"
+            || detectedGameName == "Roseline" || detectedGameName == "roseline"
+            || detectedGameName == "sober" || detectedGameName == "Sober";
+    }
+
     static std::string activeProfileName;
     static std::string activeProfilePath;
     static std::string activeShaderProfilePath;
@@ -4394,6 +4405,8 @@ namespace VKIntox
         if (presentResult == VK_ERROR_DEVICE_LOST)
             panicLayer(logicalDevice, "Vulkan device lost during final present");
         
+        const bool hideSuboptimal = presentResult == VK_SUBOPTIMAL_KHR && isTranslationLayerHost();
+
         // OUT_OF_DATE / SUBOPTIMAL: flag the affected swapchains for reset.
         if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR)
         {
@@ -4416,7 +4429,14 @@ namespace VKIntox
             }
             // returning SUCCESS here hid OUT_OF_DATE from the application,
             // which is the standard recreate-now signal; its present path then
-            // waited forever on frames the compositor would never take
+            // waited forever on frames the compositor would never take.
+            // SUBOPTIMAL is different: the swapchain still presents, and
+            // Rosemary's recreate path is the one that starves its drawables.
+            if (hideSuboptimal)
+            {
+                Logger::warn("QueuePresentKHR: reporting SUCCESS for SUBOPTIMAL on a translation-layer host");
+                return VK_SUCCESS;
+            }
             return presentResult;
         }
         

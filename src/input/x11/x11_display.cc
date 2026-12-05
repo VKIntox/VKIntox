@@ -455,6 +455,40 @@ namespace VKIntox
         x11UpdateInputShields(&whole, 1, true);
     }
 
+    static bool g_pointerButtonGrabActive = false;
+
+    void x11SetPointerButtonGrab(bool active)
+    {
+        if (x11Display() == nullptr)
+            return;
+
+        const Window parent = (Window)x11GameWindow();
+        if (parent == 0)
+            return;
+
+        if (active == g_pointerButtonGrabActive)
+            return;
+
+        if (active)
+        {
+            const int status = XGrabButton(g_display, AnyButton, AnyModifier, parent, False,
+                                           ButtonPressMask | ButtonReleaseMask,
+                                           GrabModeAsync, GrabModeAsync, None, None);
+            if (status != GrabSuccess)
+            {
+                Logger::warn("X11 input: button grab failed (" + std::to_string(status) + ")");
+                return;
+            }
+            g_pointerButtonGrabActive = true;
+        }
+        else
+        {
+            XUngrabButton(g_display, AnyButton, AnyModifier, parent);
+            g_pointerButtonGrabActive = false;
+        }
+        XFlush(g_display);
+    }
+
     bool x11GrabActive()
     {
         return g_keyboardGrabActive.load(std::memory_order_acquire);
