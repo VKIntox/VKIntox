@@ -6,6 +6,7 @@
 #include "render/resources/format.hh"
 #include "render/swapchain/logical_swapchain.hh"
 #include "overlay/shell/imgui_overlay.hh"
+#include "util/game_focus.hh"
 #include "util/logger.hh"
 #include "overlay/shell/fps_metrics.hh"
 
@@ -864,9 +865,31 @@ namespace VKIntox::FrameGen
             fallback.pWaitSemaphores = nullptr;
         }
         const auto presentComposited = [&]() -> VkResult {
-            flushPaced();
+            flushPaced(250);
             return presentToQueue(logicalDevice, queue, &fallback);
         };
+        // A tabbed-out Wayland window can have the compositor stop consuming
+        // presents. Generated frames then park inside vkQueuePresentKHR, and
+        // any flush waiting for them stalls the game. Skip generation while
+        // unfocused: the real frame goes straight through, and the queued
+        // frames drain (or are retired with the swapchain) when it resumes.
+        if (!gameWindowFocused())
+        {
+            if (!m_paused)
+            {
+                m_paused = true;
+                Logger::info("FG: game window unfocused; frame generation paused");
+            }
+            return presentToQueue(logicalDevice, queue, &fallback);
+        }
+        if (m_paused)
+        {
+            m_paused = false;
+            Logger::info("FG: game window focused; frame generation resumed");
+            // clear frames queued before the tab-out without letting a parked
+            // compositor hold this present
+            flushPaced(250);
+        }
         if (!m_ready.load())
         {
             if (!m_warmupStarted.load(std::memory_order_acquire) && ++m_passThroughPresents >= 2)
@@ -1540,6 +1563,18 @@ namespace VKIntox::FrameGen
         return wait(m_logicalDevice->device, &info, 100'000'000ull) == VK_SUCCESS;
     }
 
+    bool FgSwapchain::waitPresenterIdle(uint32_t timeoutMs)
+    {
+        if (!m_presenter.joinable())
+            return true;
+        std::unique_lock<std::mutex> lock(m_pacedMutex);
+        if (m_paced.empty() && !m_presenterBusy)
+            return true;
+        return m_pacedDoneCv.wait_for(
+            lock, std::chrono::milliseconds(timeoutMs),
+            [&] { return m_paced.empty() && !m_presenterBusy; });
+    }
+
     void FgSwapchain::presenterLoop()
     {
         std::unique_lock<std::mutex> lock(m_pacedMutex);
@@ -1649,22 +1684,28 @@ namespace VKIntox::FrameGen
         }
     }
 
-    void FgSwapchain::flushPaced() noexcept
+    bool FgSwapchain::flushPaced(uint32_t timeoutMs) noexcept
     {
         if (!m_presenter.joinable())
-            return;
+            return true;
         try
         {
             std::unique_lock<std::mutex> lock(m_pacedMutex);
             if (m_paced.empty() && !m_presenterBusy)
-                return;
+                return true;
             m_flushPaced = true;
             m_pacedCv.notify_all();
-            m_pacedDoneCv.wait(lock, [&] { return m_paced.empty() && !m_presenterBusy; });
+            const bool drained = m_pacedDoneCv.wait_for(
+                lock, std::chrono::milliseconds(timeoutMs),
+                [&] { return m_paced.empty() && !m_presenterBusy; });
             m_flushPaced = false;
+            if (!drained)
+                Logger::warn("FG: paced presents are still parked in the compositor; leaving them queued");
+            return drained;
         }
         catch (...)
         {
+            return false;
         }
     }
 
@@ -1677,8 +1718,17 @@ namespace VKIntox::FrameGen
             m_presenterStop = true;
         }
         m_pacedCv.notify_all();
-        // every queued present still runs: an acquired image that is never
-        // presented would be lost to the swapchain for good
+        // Every queued present still runs: an acquired image that is never
+        // presented would be lost to the swapchain for good. A tabbed-out
+        // compositor can park that present indefinitely, so bound the join.
+        // Runtime teardown retains a busy engine (LogicalSwapchain::destroy);
+        // reaching the detach path means a caller skipped that check.
+        if (!waitPresenterIdle(250))
+        {
+            Logger::warn("FG: presenter is still parked in the compositor; detaching it");
+            m_presenter.detach();
+            return;
+        }
         try { m_presenter.join(); } catch (...) {}
     }
 

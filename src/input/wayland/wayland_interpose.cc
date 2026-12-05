@@ -21,6 +21,7 @@
 #include "input/wayland/mouse_input_wayland.hh"
 #include "input/wayland/keyboard_input_wayland.hh"
 #include "input/wayland/wayland_syncobj_gate.hh"
+#include "util/game_focus.hh"
 #include "util/logger.hh"
 #include "cursor-shape-v1-client-protocol.h"
 
@@ -530,6 +531,7 @@ static void wk_keymap(void* data, wl_keyboard* kb, uint32_t format, int32_t fd, 
 
 static void wk_enter(void* data, wl_keyboard* kb, uint32_t serial, wl_surface* s, wl_array* keys)
 {
+    VKIntox::setGameWindowFocused(true);
     // Forward enter so the game's keyboard state stays consistent; individual
     // keys are withheld in wk_key while the pointer is over the overlay or the
     // interactive shell owns the keyboard.
@@ -541,6 +543,7 @@ static void wk_enter(void* data, wl_keyboard* kb, uint32_t serial, wl_surface* s
 
 static void wk_leave(void* data, wl_keyboard* kb, uint32_t serial, wl_surface* s)
 {
+    VKIntox::setGameWindowFocused(false);
     VKIntox::mirrorKeyboardFocusLost();
     std::lock_guard<std::mutex> lock(gameDataMutex);
     auto it = gameKeyboards.find(kb);

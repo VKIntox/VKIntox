@@ -53,6 +53,7 @@
 #include "framegen/present.hh"
 #include "render/swapchain/fake_swapchain.hh"
 #include "render/resources/format.hh"
+#include "util/game_focus.hh"
 #include "util/logger.hh"
 
 #include "effects/runtime/effect.hh"
@@ -126,6 +127,51 @@ namespace VKIntox
     std::unordered_map<void*, void*>                                      physicalDeviceInstanceKey;
     std::unordered_map<void*, std::shared_ptr<LogicalDevice>>             deviceMap;
     std::unordered_map<VkSwapchainKHR, std::shared_ptr<LogicalSwapchain>> swapchainMap;
+
+    // A swapchain whose FG presenter still has a generated frame parked in a
+    // tabbed-out compositor cannot be freed: ~FgSwapchain would join a thread
+    // stuck inside vkQueuePresentKHR. Keep the logical swapchain (and its real
+    // handle) alive and retry at the next create/destroy instead.
+    struct DeferredSwapchain
+    {
+        std::shared_ptr<LogicalSwapchain> swapchain;
+        VkAllocationCallbacks allocator{};
+        bool hasAllocator = false;
+    };
+    std::vector<DeferredSwapchain> deferredSwapchains;
+
+    static void retryDeferredSwapchains(VkSwapchainKHR skip = VK_NULL_HANDLE)
+    {
+        for (auto it = deferredSwapchains.begin(); it != deferredSwapchains.end();)
+        {
+            LogicalSwapchain* sc = it->swapchain.get();
+            if (!sc || !sc->logicalDevice)
+            {
+                it = deferredSwapchains.erase(it);
+                continue;
+            }
+            // never retire a handle the app is about to pass as oldSwapchain
+            if (skip != VK_NULL_HANDLE && sc->handle == skip)
+            {
+                ++it;
+                continue;
+            }
+            if (!sc->destroy())
+            {
+                ++it;
+                continue;
+            }
+            if (sc->handle != VK_NULL_HANDLE)
+            {
+                sc->logicalDevice->vkd.DestroySwapchainKHR(
+                    sc->logicalDevice->device, sc->handle,
+                    it->hasAllocator ? &it->allocator : nullptr);
+                sc->handle = VK_NULL_HANDLE;
+            }
+            Logger::info("deferred swapchain destroy completed");
+            it = deferredSwapchains.erase(it);
+        }
+    }
 
     static std::atomic<std::shared_ptr<const std::unordered_map<void*, std::shared_ptr<LogicalDevice>>>> deviceDirectorySnapshot;
     void republishDeviceDirectoryLocked()
@@ -2552,17 +2598,46 @@ namespace VKIntox
         // the device without a swapchain teardown, such as a lost device.
         DeferredDestroyQueue::instance().flush(logicalDevice);
 
-        // Destroy all swapchains belonging to this device first
+        // Destroy all swapchains belonging to this device first. A parked FG
+        // present can make one fail to idle; the bounded presenter teardown
+        // keeps that from hanging the device destroy.
         for (auto swapIt = swapchainMap.begin(); swapIt != swapchainMap.end(); )
         {
             if (swapIt->second && swapIt->second->logicalDevice == logicalDevice)
             {
-                swapIt->second->destroy();
+                if (!swapIt->second->destroy())
+                    Logger::warn("vkDestroyDevice: a swapchain still had a parked FG present");
                 swapIt = swapchainMap.erase(swapIt);
             }
             else
             {
                 ++swapIt;
+            }
+        }
+        for (auto it = deferredSwapchains.begin(); it != deferredSwapchains.end(); )
+        {
+            LogicalSwapchain* sc = it->swapchain.get();
+            if (!sc || !sc->logicalDevice || sc->logicalDevice == logicalDevice)
+            {
+                if (sc && sc->logicalDevice && sc->handle != VK_NULL_HANDLE)
+                {
+                    if (sc->destroy())
+                    {
+                        sc->logicalDevice->vkd.DestroySwapchainKHR(
+                            sc->logicalDevice->device, sc->handle,
+                            it->hasAllocator ? &it->allocator : nullptr);
+                        sc->handle = VK_NULL_HANDLE;
+                    }
+                    else
+                    {
+                        Logger::warn("vkDestroyDevice: a deferred swapchain still had a parked FG present");
+                    }
+                }
+                it = deferredSwapchains.erase(it);
+            }
+            else
+            {
+                ++it;
             }
         }
 
@@ -2660,6 +2735,7 @@ namespace VKIntox
         scoped_lock l(globalLock);
 
         VKINTOX_LOG_TRACE([&](std::string& s) { s = "vkCreateSwapchainKHR"; });
+        retryDeferredSwapchains(pCreateInfo ? pCreateInfo->oldSwapchain : VK_NULL_HANDLE);
         auto devIt = deviceMap.find(GetKey(device));
         if (devIt == deviceMap.end() || !devIt->second)
             return VK_ERROR_DEVICE_LOST;
@@ -2833,8 +2909,14 @@ namespace VKIntox
                 // destroy the retired entry before dropping our last reference. overwriting
                 // it leaked and raced every in-flight resource on each resize,
                 // which is how rapid rebuild churn turned into device-lost.
-                if (oldIt->second.get() != logicalSwapchain.get())
-                    oldIt->second->destroy();
+                if (oldIt->second.get() != logicalSwapchain.get()
+                    && !oldIt->second->destroy())
+                {
+                    // This branch only happens when the driver hands back a
+                    // handle the map already holds, so the old wrapper must
+                    // share it with the new one and cannot be deferred.
+                    Logger::warn("CreateSwapchainKHR: stale swapchain still had a parked FG present");
+                }
 
                 // Replace the old entry
                 swapchainMap[(VkSwapchainKHR)handle] = logicalSwapchain;
@@ -4679,7 +4761,13 @@ namespace VKIntox
                     const bool due = std::any_of(retired.begin(), retired.end(), [&](const auto& r) {
                         return logicalSwapchain->fgPresentCount - r.retiredAtPresent >= settle;
                     });
-                    if (due && waitQueueIdleBounded(logicalDevice, "FG engine retire", 250))
+                    // a retired presenter parked in a tabbed-out compositor
+                    // must not be freed under its own thread
+                    const bool dueBusy = std::any_of(retired.begin(), retired.end(), [&](const auto& r) {
+                        return logicalSwapchain->fgPresentCount - r.retiredAtPresent >= settle
+                            && r.fg && !r.fg->waitPresenterIdle(0);
+                    });
+                    if (due && !dueBusy && waitQueueIdleBounded(logicalDevice, "FG engine retire", 250))
                     {
                         retired.erase(std::remove_if(retired.begin(), retired.end(), [&](const auto& r) {
                             return logicalSwapchain->fgPresentCount - r.retiredAtPresent >= settle;
@@ -4702,6 +4790,18 @@ namespace VKIntox
                     logicalSwapchain->fgChangeLogged = false;
                     logicalSwapchain->fgRecreateRequested = false;
                 };
+
+                const bool windowFocused = gameWindowFocused();
+                if (windowFocused && logicalSwapchain->fgPausedByFocus)
+                {
+                    logicalSwapchain->fgPausedByFocus = false;
+                    Logger::info("FG: window focused again; rebuilding the engine paused by the tab-out");
+                    if (logicalSwapchain->fg)
+                        retireEngine();
+                    logicalSwapchain->fgStale = false;
+                    logicalSwapchain->fgInitFailed = false;
+                    logicalSwapchain->fgChangeLogged = false;
+                }
 
                 // FIFO is what lets generated frames reach the screen. A
                 // swapchain created with FG off keeps the app's mode; switching
@@ -4759,12 +4859,27 @@ namespace VKIntox
                 else if (logicalSwapchain->fg
                          && (logicalSwapchain->fg->hostLost() || logicalSwapchain->fg->warmupFailed()))
                 {
-                    logicalSwapchain->fgStale = true;
-                    logicalSwapchain->fgInitFailed = true;
-                    if (!logicalSwapchain->fgChangeLogged)
+                    if (!windowFocused)
                     {
-                        logicalSwapchain->fgChangeLogged = true;
-                        Logger::err("FG: host lost or warmup failed; frame generation is disabled until settings change");
+                        // A tabbed-out compositor can make the host look dead:
+                        // scheduleFrames times out on unconsumed frames. Keep
+                        // the engine so focus regain can rebuild it.
+                        logicalSwapchain->fgPausedByFocus = true;
+                        if (!logicalSwapchain->fgChangeLogged)
+                        {
+                            logicalSwapchain->fgChangeLogged = true;
+                            Logger::info("FG: host is unresponsive while the window is unfocused; will retry on focus");
+                        }
+                    }
+                    else
+                    {
+                        logicalSwapchain->fgStale = true;
+                        logicalSwapchain->fgInitFailed = true;
+                        if (!logicalSwapchain->fgChangeLogged)
+                        {
+                            logicalSwapchain->fgChangeLogged = true;
+                            Logger::err("FG: host lost or warmup failed; frame generation is disabled until settings change");
+                        }
                     }
                 }
                 else if (!logicalSwapchain->fg && logicalSwapchain->fgInitFailed
@@ -4918,13 +5033,50 @@ namespace VKIntox
         // we need to delete the infos of the oldswapchain
 
         VKINTOX_LOG_TRACE([&](std::string& s) { s = "vkDestroySwapchainKHR " + convertToString(swapchain); });
+        // A destroy for a swapchain the layer already deferred: retry its
+        // presenter, but never call the driver twice or while it is parked.
+        for (auto deferredIt = deferredSwapchains.begin(); deferredIt != deferredSwapchains.end(); ++deferredIt)
+        {
+            LogicalSwapchain* sc = deferredIt->swapchain.get();
+            if (!sc || !sc->logicalDevice || sc->handle != swapchain)
+                continue;
+            if (sc->destroy())
+            {
+                sc->logicalDevice->vkd.DestroySwapchainKHR(
+                    sc->logicalDevice->device, swapchain,
+                    deferredIt->hasAllocator ? &deferredIt->allocator : nullptr);
+                sc->handle = VK_NULL_HANDLE;
+                deferredSwapchains.erase(deferredIt);
+            }
+            else
+            {
+                Logger::info("vkDestroySwapchainKHR: swapchain is already deferred; still waiting for its parked FG present");
+            }
+            return;
+        }
+        retryDeferredSwapchains(swapchain);
         auto devIt = deviceMap.find(GetKey(device));
         bool layerTeardownIdled = true;
         {
             auto it = swapchainMap.find(swapchain);
             if (it != swapchainMap.end() && it->second)
-                layerTeardownIdled = it->second->destroy();
-            swapchainMap.erase(swapchain);
+            {
+                std::shared_ptr<LogicalSwapchain> logicalSwapchain = it->second;
+                swapchainMap.erase(it);
+                layerTeardownIdled = logicalSwapchain->destroy();
+                if (!layerTeardownIdled)
+                {
+                    DeferredSwapchain deferred;
+                    deferred.swapchain = std::move(logicalSwapchain);
+                    if (pAllocator)
+                    {
+                        deferred.allocator = *pAllocator;
+                        deferred.hasAllocator = true;
+                    }
+                    deferredSwapchains.push_back(std::move(deferred));
+                    Logger::warn("vkDestroySwapchainKHR: deferring the logical swapchain until its parked FG present leaves the compositor");
+                }
+            }
         }
         if (devIt != deviceMap.end() && devIt->second)
         {

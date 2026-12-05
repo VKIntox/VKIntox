@@ -112,10 +112,15 @@ namespace VKIntox
             // Issues every queued paced present now. Called before this
             // engine is retired, so its frames never interleave with presents
             // from the next one.
-            void drainPresents() noexcept { flushPaced(); }
+            void drainPresents() noexcept { flushPaced(250); }
 
             bool warmupFailed() const { return m_warmupFailed.load(); }
             bool hostLost() const;
+
+            // False when a generated frame is still queued or inside
+            // vkQueuePresentKHR (a tabbed-out compositor can park it there).
+            // Runtime teardown retains the swapchain instead of destroying it.
+            bool waitPresenterIdle(uint32_t timeoutMs);
 
         private:
             struct LossReleaseState
@@ -173,9 +178,10 @@ namespace VKIntox
             };
             void presenterLoop();
             void stopPresenter() noexcept;
-            // blocks until every queued paced present has been issued, so a
-            // present from the game thread can never overtake them
-            void flushPaced() noexcept;
+            // waits (bounded) until every queued paced present has been issued,
+            // so a present from the game thread can never overtake them. False
+            // when the compositor has parked the presenter; never wait forever.
+            bool flushPaced(uint32_t timeoutMs = 250) noexcept;
             bool waitReady(uint64_t value) const;
             // FG GPU work goes to the device's FG work queue (the game's queue
             // when there is none), so waits on the generator never hold the game
@@ -187,6 +193,8 @@ namespace VKIntox
             std::deque<PacedPresent> m_paced;
             bool m_presenterStop = false;
             bool m_presenterBusy = false;
+            // generation is bypassed while the game window is unfocused
+            bool m_paused = false;
             bool m_flushPaced = false;
             uint64_t m_pacedBatch = 0;
             std::atomic<int> m_pacedError{VK_SUCCESS};

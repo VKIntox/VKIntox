@@ -181,6 +181,9 @@ namespace VKIntox
         // wait for the next launch instead of tearing it down mid-frame
         bool fgStale = false;
         bool fgChangeLogged = false;
+        // the host stopped responding while the window was unfocused (a parked
+        // compositor looks like a dead host); rebuild instead of latching FG off
+        bool fgPausedByFocus = false;
         // engine init is expensive; a failed attempt is latched until the
         // next swapchain instead of being retried every present
         bool fgInitFailed = false;

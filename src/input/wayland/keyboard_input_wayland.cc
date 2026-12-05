@@ -4,6 +4,7 @@
 #include "input/wayland/wayland_input_common.hh"
 #include "input/wayland/wayland_interpose.hh"
 #include "input/wayland/wayland_display.hh"
+#include "util/game_focus.hh"
 #include "util/logger.hh"
 
 #include <wayland-client.h>
@@ -194,11 +195,13 @@ namespace VKIntox
                               uint32_t /*serial*/, wl_surface* /*surface*/,
                               wl_array* /*keys*/)
     {
+        VKIntox::setGameWindowFocused(true);
     }
 
     static void keyboardLeave(void* /*data*/, wl_keyboard* /*keyboard*/,
                               uint32_t /*serial*/, wl_surface* /*surface*/)
     {
+        VKIntox::setGameWindowFocused(false);
         if (waylandKeyboardWrapped())
             return;
         std::lock_guard<std::mutex> lock(keyboardMutex);

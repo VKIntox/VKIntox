@@ -11,6 +11,30 @@ namespace VKIntox
 
     bool LogicalSwapchain::destroy()
     {
+        // The game queue can be idle while a generated frame is still parked in
+        // the compositor on the FG present queue. Destroying the engine then
+        // joins a presenter stuck inside vkQueuePresentKHR while globalLock is
+        // held, which is the tab-out freeze. Hand the swapchain back to the
+        // caller to retry once the present returns.
+        if (fgBuild && !fgBuild->done.load(std::memory_order_acquire))
+        {
+            Logger::info("[DESTROY-TRACE] FG engine build is still running; deferring this swapchain");
+            return false;
+        }
+        if (fg && !fg->waitPresenterIdle(250))
+        {
+            Logger::warn("[DESTROY-TRACE] FG presenter has a present parked in the compositor; deferring this swapchain");
+            return false;
+        }
+        for (const auto& retired : fgRetired)
+        {
+            if (retired.fg && !retired.fg->waitPresenterIdle(0))
+            {
+                Logger::warn("[DESTROY-TRACE] a retired FG presenter is still busy; deferring this swapchain");
+                return false;
+            }
+        }
+
         if (imageCount > 0)
         {
             // Wait for GPU to finish before destroying resources. Bounded: if
