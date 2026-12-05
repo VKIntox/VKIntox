@@ -7,6 +7,7 @@ set -euo pipefail
 REPO="VKIntox/VKIntox"
 LAYER_ID="org.freedesktop.Platform.VulkanLayer.VKIntox"
 RELEASES_URL="${VKINTOX_RELEASES_URL:-https://git.buwryy.net/api/v1/repos/$REPO/releases?limit=100}"
+FALLBACK_RELEASES_URL="${VKINTOX_FALLBACK_RELEASES_URL:-https://api.github.com/repos/$REPO/releases?per_page=100}"
 EFFECT_PACKAGES_URL="${VKINTOX_EFFECT_PACKAGES_URL:-https://git.buwryy.net/$REPO/raw/branch/main/assets/EffectPackages.ini}"
 MARKER_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/VKIntox"
 MARKER=""
@@ -272,7 +273,7 @@ detect_system() {
     arch="$(uname -m)"
     case "$arch" in
         x86_64)  HOST_ARCH="x86_64" ;;
-        aarch64) HOST_ARCH="aarch64" ;;
+        aarch64 | arm64) HOST_ARCH="aarch64" ;;
         *) die "vkintox ships x86_64 and aarch64 packages (this machine is $arch)" ;;
     esac
     id=""
@@ -301,7 +302,7 @@ detect_system() {
             ;;
     esac
     case "$SYSTEM_KIND" in
-        rpm) ASSET_GLOB="*-$HOST_ARCH.rpm" ;;
+        rpm) ASSET_GLOB="*.$HOST_ARCH.rpm" ;;
         deb)
             # debian names its arches amd64 and arm64, not uname's x86_64/aarch64
             if [[ "$HOST_ARCH" == "aarch64" ]]; then
@@ -389,23 +390,41 @@ select_flatpak_app() {
     require_flatpak_app_id "$APP_ID"
 }
 
-fetch_releases() {
-    local http
-    start_spin "fetching releases..."
-    http=$(curl -sSL -w '%{http_code}' \
+# sets RELEASES_HTTP; succeeds only on a 200 carrying a non-empty release list
+try_releases() {
+    local url="$1"
+    local -a auth=()
+    # a GitHub token must never be sent to any other host
+    [[ "$url" == https://api.github.com/* ]] && auth=("${AUTH_ARGS[@]}")
+    rm -f "$TMP_DIR/releases.json"
+    RELEASES_HTTP=$(curl -sSL --connect-timeout 10 --max-time 30 -w '%{http_code}' \
         -H 'Accept: application/vnd.github+json' \
         -H 'X-GitHub-Api-Version: 2022-11-28' \
-        "${AUTH_ARGS[@]}" \
-        "$RELEASES_URL" -o "$TMP_DIR/releases.json" || true)
-    stop_spin
-    case "$http" in
-        200) ;;
-        403) die "GitHub API rate limit hit (HTTP 403); set GH_TOKEN or wait and retry" ;;
-        404) die "no vkintox releases were found" ;;
-        *) die "couldn't fetch releases (HTTP ${http:-no response})" ;;
+        "${auth[@]}" \
+        "$url" -o "$TMP_DIR/releases.json" 2>/dev/null) || RELEASES_HTTP="000"
+    [[ "$RELEASES_HTTP" == "200" ]] &&
+        jq -e 'type == "array" and length > 0' "$TMP_DIR/releases.json" >/dev/null 2>&1
+}
+
+fetch_releases() {
+    local primary
+    start_spin "fetching releases..."
+    if try_releases "$RELEASES_URL"; then
+        stop_spin
+        return 0
+    fi
+    primary="$RELEASES_HTTP"
+    warn "primary release server unavailable (HTTP $primary); trying GitHub"
+    start_spin "fetching releases from GitHub..."
+    if try_releases "$FALLBACK_RELEASES_URL"; then
+        ok "using releases from GitHub"
+        return 0
+    fi
+    case "$RELEASES_HTTP" in
+        403 | 429) die "GitHub API rate limit hit (HTTP $RELEASES_HTTP); set GH_TOKEN or wait and retry" ;;
+        200 | 404) die "no vkintox releases were found (primary HTTP $primary, GitHub HTTP $RELEASES_HTTP)" ;;
+        *) die "couldn't fetch releases (primary HTTP $primary, GitHub HTTP $RELEASES_HTTP)" ;;
     esac
-    jq -e 'type == "array" and length > 0' "$TMP_DIR/releases.json" >/dev/null 2>&1 ||
-        die "no vkintox releases are published yet"
 }
 
 REL_TAG=() REL_BASE=() REL_CAT=() REL_HOTFIX=() REL_DATE=() REL_ASSET=() REL_URL=() REL_DIGEST=()
@@ -425,7 +444,10 @@ load_releases() {
         esac
         if [[ "$METHOD" == "system" && "$SYSTEM_KIND" == "rpm" ]]; then
             if [[ "$RPM_FLAVOR" == "fedora" ]]; then
-                [[ "$name" == *".fc"*".$HOST_ARCH.rpm" ]] || continue
+                # match this Fedora release; non-Fedora rhel-likes take any fc build
+                local fedora
+                fedora=$(rpm -E '%{?fedora}' 2>/dev/null || true)
+                [[ "$name" == *".fc${fedora:-*}.$HOST_ARCH.rpm" ]] || [[ -z "$fedora" && "$name" == *".fc"*".$HOST_ARCH.rpm" ]] || continue
             else
                 [[ "$name" != *".fc"* ]] || continue
             fi
@@ -667,9 +689,9 @@ ensure_mako_fg() {
         return 0
     fi
     local lib dir base="" tmp runner=() source file ref="${VKINTOX_FG_REF:-framegen}"
-    lib=$(ldconfig -p 2>/dev/null | awk '/libvkintox\.so/{print $NF; exit}')
+    lib=$(ldconfig -p 2>/dev/null | awk '/libvkintox\.so/ && !f {print $NF; f=1}') || true
     if [[ -z "$lib" ]]; then
-        lib=$(find /usr/lib /usr/lib64 /usr/local/lib -name libvkintox.so 2>/dev/null | head -1)
+        lib=$(find /usr/lib /usr/lib64 /usr/local/lib -name libvkintox.so 2>/dev/null | head -1) || true
     fi
     [[ -n "$lib" ]] || return 0
     dir="$(dirname "$lib")/mako-fg"
@@ -823,71 +845,6 @@ PY
     else
         warn "couldn't update Roseline's settings.toml"
     fi
-}
-
-seed_builtin_shaders() {
-    local dir="$SHADERS_DIR/VKIntox" base="" source file
-    if ((DRY_RUN)); then
-        say "dry run: would install the VKIntox built-in shaders"
-        return 0
-    fi
-    mkdir -p "$dir"
-    for source in "https://git.buwryy.net/VKIntox/VKIntoxEffects/raw/branch/main" \
-                  "https://raw.githubusercontent.com/VKIntox/VKIntoxEffects/main"; do
-        if curl -fsSL --retry 2 -o "$dir/IntoxCommon.fxh" "$source/IntoxCommon.fxh"; then
-            base="$source"
-            break
-        fi
-    done
-    [[ -n "$base" ]] || { warn "couldn't fetch the VKIntox built-in shaders"; return 0; }
-    for file in MSAA.fx ExponentialFog.fx IntoxMXAO.fx IntoxSSR.fx IntoxRimlight.fx IntoxDepthColorCorrection.fx; do
-        run_progress "fetching $file" curl -fsSL --retry 3 --retry-delay 1 -o "$dir/$file" "$base/$file"
-    done
-    ok "VKIntox built-in shaders installed"
-}
-
-ensure_mako_fg() {
-    [[ "$METHOD" == "flatpak" ]] && return 0
-    if [[ "$(uname -m)" != "x86_64" ]]; then
-        say "frame generation host is x86_64-only; skipping"
-        return 0
-    fi
-    local lib dir base="" tmp runner=() source file ref="${VKINTOX_FG_REF:-framegen}"
-    lib=$(ldconfig -p 2>/dev/null | awk '/libvkintox\.so/{print $NF; exit}')
-    if [[ -z "$lib" ]]; then
-        lib=$(find /usr/lib /usr/lib64 /usr/local/lib -name libvkintox.so 2>/dev/null | head -1)
-    fi
-    [[ -n "$lib" ]] || return 0
-    dir="$(dirname "$lib")/mako-fg"
-    if [[ -x "$dir/mako-fg-host" && -s "$dir/model/weights.bin" ]]; then
-        return 0
-    fi
-    if ((DRY_RUN)); then
-        say "dry run: would seed the MAKO frame generation package into $dir"
-        return 0
-    fi
-    section "frame generation"
-    tmp="$TMP_DIR/mako-fg"
-    mkdir -p "$tmp/model"
-    for source in "https://git.buwryy.net/$REPO/raw/branch/$ref/src/framegen/mako-fg" \
-                  "https://raw.githubusercontent.com/$REPO/$ref/src/framegen/mako-fg"; do
-        if curl -fsSL --retry 2 -o "$tmp/mako-fg-host" "$source/mako-fg-host"; then
-            base="$source"
-            break
-        fi
-    done
-    [[ -n "$base" ]] || die "could not download the MAKO frame generation package"
-    for file in version.json model/weights.bin model/ops.spv model/transport.spv model/mixture.spv; do
-        run_progress "fetching MAKO $file" curl -fsSL --retry 3 --retry-delay 1 -o "$tmp/$file" "$base/$file"
-    done
-    ((EUID != 0)) && runner=(sudo)
-    "${runner[@]}" install -d "$dir/model"
-    "${runner[@]}" install -m 755 "$tmp/mako-fg-host" "$dir/mako-fg-host"
-    "${runner[@]}" install -m 644 "$tmp/version.json" "$dir/version.json"
-    for file in weights.bin ops.spv transport.spv mixture.spv; do
-        "${runner[@]}" install -m 644 "$tmp/model/$file" "$dir/model/$file"
-    done
-    ok "MAKO frame generation package installed"
 }
 
 installed_pkg_version() {
@@ -1082,7 +1039,9 @@ seed_fonts() {
         cp "$APP_CONFIG/font/MaterialSymbolsRounded.ttf" "$APP_CONFIG/font/MaterialSymbolsRoundedBold.ttf" 2>/dev/null || true
     seed_google_license robotoflex LICENSE-SIL-OFL-1.1.txt
     seed_google_license materialsymbolsrounded LICENSE-Apache-2.0.txt
-    [[ -s "$APP_CONFIG/font/RobotoFlex.ttf" ]] && cp "$APP_CONFIG/font/RobotoFlex.ttf" "$APP_CONFIG/font/font.ttf"
+    if [[ -s "$APP_CONFIG/font/RobotoFlex.ttf" ]]; then
+        cp "$APP_CONFIG/font/RobotoFlex.ttf" "$APP_CONFIG/font/font.ttf"
+    fi
 }
 
 effects_current() {
@@ -1214,9 +1173,9 @@ else
     # installed apps' arch instead of the generic glob
     case "$(uname -m)" in
         x86_64)  ASSET_GLOB='*-x86_64.flatpak' ;;
-        aarch64) ASSET_GLOB='*-aarch64.flatpak' ;;
+        aarch64 | arm64) ASSET_GLOB='*-aarch64.flatpak' ;;
         armv7l|armv8l) ASSET_GLOB='*-arm.flatpak' ;;
-        *) ASSET_GLOB='*-x86_64.flatpak' ;;
+        *) die "no vkintox flatpak is published for $(uname -m)" ;;
     esac
     select_flatpak_app
 fi
