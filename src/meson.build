@@ -220,13 +220,14 @@ stb_inc = include_directories('vendor/stb')
 source_inc = include_directories('.')
 
 # The XDG desktop portal is reached over the session bus through GIO, which is
-# present on the desktop and inside Flatpak runtimes. Optional: without it the
-# shader manager falls back to the in-overlay file browser.
+# present on the desktop and inside Flatpak runtimes. It must not be linked into
+# libvkintox.so itself: the layer is loaded early, and a global system GLib
+# preempts Rosemary's WebKit g_spawn_sync shim, breaking its private-server
+# views. The dialog lives in a module loaded with RTLD_LOCAL instead.
 gio_dep = dependency('gio-2.0', required: false)
 vkintox_deps = [x11_dep, xi_dep, xtst_dep, wayland_client_dep, xkbcommon_dep, reshade_dep]
 vkintox_cpp_args = ['-DIMGUI_IMPL_VULKAN_NO_PROTOTYPES']
 if gio_dep.found()
-    vkintox_deps += gio_dep
     vkintox_cpp_args += '-DVKINTOX_HAVE_GIO=1'
 endif
 
@@ -242,6 +243,18 @@ vkintox_lib = shared_library('vkintox',
     gnu_symbol_visibility: 'hidden',
     install : true,
     install_dir : lib_dir)
+
+# Loaded by libvkintox.so on the first file dialog with RTLD_LOCAL. Keeping its
+# GLib dependency out of the layer is what lets Rosemary's WebKit shim win the
+# g_spawn_sync lookup order.
+if gio_dep.found()
+    shared_library('vkintox_portal',
+        'util/portal_dialog.cc',
+        include_directories : [source_inc],
+        dependencies : [gio_dep],
+        install : true,
+        install_dir : lib_dir)
+endif
 
 shader_check = executable('vkintox-shader-check',
     '../tools/shader_check.cc',
@@ -308,6 +321,14 @@ vk_handle_tests = executable('vkintox-vk-handle-tests',
 test('vk handle ordering', vk_handle_tests)
 
 libdl_dep = meson.get_compiler('cpp').find_library('dl', required : false)
+
+# The layer must not drag GLib/GIO into the global symbol scope: Rosemary's
+# WebKit shim interposes g_spawn_sync() and loses to system GLib otherwise.
+layer_glib_isolation_test = executable('vkintox-layer-glib-isolation-tests',
+    'tests/layer_glib_isolation_test.cc',
+    dependencies : [libdl_dep])
+test('layer GLib isolation', layer_glib_isolation_test, args: [vkintox_lib.full_path()])
+
 signal_chain_tests = executable('vkintox-signal-chain-tests',
     'tests/signal_chain_test.cc',
     dependencies : [libdl_dep])
