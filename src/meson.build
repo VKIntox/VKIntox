@@ -221,8 +221,10 @@ stb_inc = include_directories('vendor/stb')
 source_inc = include_directories('.')
 
 # The XDG desktop portal is reached over the session bus through GIO, which is
-# present on the desktop and inside Flatpak runtimes. Optional: without it the
-# shader manager falls back to the in-overlay file browser.
+# present on the desktop and inside Flatpak runtimes. It must not be linked into
+# libvkintox.so itself: the layer is loaded early, and a global system GLib
+# preempts Rosemary's WebKit g_spawn_sync shim, breaking its private-server
+# views. The dialog lives in a module loaded with RTLD_LOCAL instead.
 
 libdl_dep = meson.get_compiler('cpp').find_library('dl', required : false)
 
@@ -309,7 +311,6 @@ if have_fg_engine
     vkintox_cpp_args += ['-DVKINTOX_HAVE_FG_ENGINE=1']
 endif
 if gio_dep.found()
-    vkintox_deps += gio_dep
     vkintox_cpp_args += '-DVKINTOX_HAVE_GIO=1'
 endif
 
@@ -348,7 +349,19 @@ vkintox_lib = shared_library('vkintox',
     install : true,
     install_dir : lib_dir)
 
-executable('vkintox-shader-check',
+# Loaded by libvkintox.so on the first file dialog with RTLD_LOCAL. Keeping its
+# GLib dependency out of the layer is what lets Rosemary's WebKit shim win the
+# g_spawn_sync lookup order.
+if gio_dep.found()
+    shared_library('vkintox_portal',
+        'util/portal_dialog.cc',
+        include_directories : [source_inc],
+        dependencies : [gio_dep],
+        install : true,
+        install_dir : lib_dir)
+endif
+
+shader_check = executable('vkintox-shader-check',
     '../tools/shader_check.cc',
     'effects/compiler/reshade_parser.cc',
     'vendor/reshade/effect_codegen_spirv.cc',
@@ -366,6 +379,10 @@ executable('vkintox-shader-check',
     include_directories : [VKIntox_include_path, source_inc, include_directories('vendor'), include_directories('vendor/reshade')],
     dependencies : [reshade_dep],
     install : true)
+test('reshade uniform source compile', shader_check,
+     args: [files('tests/reshade_uniforms.fx')])
+test('reshade feature source compile', shader_check,
+     args: [files('tests/reshade_features.fx')])
 
 config_serializer_tests = executable('vkintox-config-serializer-tests',
     'tests/config_serializer_test.cc',
@@ -409,6 +426,13 @@ vk_handle_tests = executable('vkintox-vk-handle-tests',
     include_directories : [source_inc])
 test('vk handle ordering', vk_handle_tests)
 
+# The layer must not drag GLib/GIO into the global symbol scope: Rosemary's
+# WebKit shim interposes g_spawn_sync() and loses to system GLib otherwise.
+layer_glib_isolation_test = executable('vkintox-layer-glib-isolation-tests',
+    'tests/layer_glib_isolation_test.cc',
+    dependencies : [libdl_dep])
+test('layer GLib isolation', layer_glib_isolation_test, args: [vkintox_lib.full_path()])
+
 signal_chain_tests = executable('vkintox-signal-chain-tests',
     'tests/signal_chain_test.cc',
     dependencies : [libdl_dep])
@@ -437,6 +461,15 @@ key_uniform_tests = executable('vkintox-key-uniform-tests',
     include_directories : [source_inc])
 test('key uniform', key_uniform_tests, args: [vkintox_lib.full_path()])
 
+# Special-uniform parity: fake mouse/overlay sources, deterministic bytes.
+reshade_uniform_tests = executable('vkintox-reshade-uniform-tests',
+    'tests/reshade_uniform_test.cc',
+    'effects/compiler/reshade_uniforms.cc',
+    'util/logger.cc',
+    dependencies : [dependency('threads')],
+    include_directories : [source_inc])
+test('reshade uniforms', reshade_uniform_tests)
+
 # DepthCopyState serializes the CmdEndRenderPass* -> QueueSubmit handoff and the
 # copy ring against DestroyDevice. A missing lock only shows as an intermittent
 # device loss under load, so the state is hammered directly here.
@@ -446,6 +479,11 @@ depth_copy_state_tests = executable('vkintox-depth-copy-state-tests',
     dependencies : [threads_dep],
     include_directories : [source_inc])
 test('depth copy state', depth_copy_state_tests)
+
+depth_area_tests = executable('vkintox-depth-area-tests',
+    'tests/depth_area_test.cc',
+    include_directories : [source_inc])
+test('depth area', depth_area_tests)
 
 # The compile cache is what stops a chain reload from re-parsing every ReShade
 # effect. Its keying and bound are the contract, and a missing lock would only

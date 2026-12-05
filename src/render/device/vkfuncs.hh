@@ -1,6 +1,8 @@
 
 #define VK_INSTANCE_FUNCS \
     FORVKFUNC(DestroyInstance) \
+    FORVKFUNC(DestroySurfaceKHR) \
+    FORVKFUNC(EnumeratePhysicalDevices) \
     FORVKFUNC(EnumerateDeviceExtensionProperties) \
     FORVKFUNC(GetPhysicalDeviceFeatures2) \
     FORVKFUNC(GetInstanceProcAddr) \

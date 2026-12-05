@@ -4,7 +4,6 @@
 #include <fstream>
 #include <string>
 #include <iostream>
-#include <vector>
 #include <chrono>
 #include <memory>
 
@@ -23,8 +22,16 @@ namespace VKIntox
         virtual ~ReshadeUniform(){};
 
     protected:
-        uint32_t offset;
-        uint32_t size;
+        // Writes values using the uniform's declared type. ReShade sources can
+        // be declared as float, int, uint, bool, or a vector of any of those.
+        void initUniform(const reshadefx::uniform_info& uniformInfo);
+        void writeValues(void* mappedBuffer, const double* values, uint32_t count) const;
+        void writeBool(void* mappedBuffer, bool value) const;
+
+        uint32_t offset = 0;
+        uint32_t size = 0;
+        reshadefx::type type{};
+        uint32_t components = 1;
     };
 
     std::vector<std::shared_ptr<ReshadeUniform>> createReshadeUniforms(reshadefx::module module);
@@ -81,9 +88,9 @@ namespace VKIntox
         std::chrono::time_point<std::chrono::high_resolution_clock> lastFrame;
 
         float min             = 0.0f;
-        float max             = 0.0f;
+        float max             = 1.0f;
         float stepMin         = 0.0f;
-        float stepMax         = 0.0f;
+        float stepMax         = 1.0f;
         float smoothing       = 0.0f;
         float currentValue[2] = {0.0f, 1.0f};
     };
@@ -96,7 +103,7 @@ namespace VKIntox
         virtual ~RandomUniform();
 
     private:
-        int max = 0;
+        int max = 0x7FFFFFFF;
         int min = 0;
     };
 
@@ -112,16 +119,12 @@ namespace VKIntox
     private:
         enum class Mode { hold, press, toggle };
 
-        void writeValue(void* mappedBuffer, bool value);
-
         // Windows virtual-key code the effect asked for, plus up to two X11
         // keysyms covering both sides of the generic modifier VKs
         uint32_t keysymA = 0;
         uint32_t keysymB = 0;
         Mode mode = Mode::hold;
         bool invert = false;
-        reshadefx::type::datatype base = reshadefx::type::t_bool;
-        uint32_t components = 1;
 
         // press/toggle edge tracking across frames
         bool lastDown = false;
@@ -134,6 +137,13 @@ namespace VKIntox
         MouseButtonUniform(reshadefx::uniform_info uniformInfo);
         void virtual update(void* mappedBuffer) override;
         virtual ~MouseButtonUniform();
+
+    private:
+        enum class Mode { hold, press, toggle };
+        uint32_t button = 0;
+        Mode mode = Mode::hold;
+        bool lastDown = false;
+        bool toggleState = false;
     };
 
     class MousePointUniform : public ReshadeUniform
@@ -150,6 +160,44 @@ namespace VKIntox
         MouseDeltaUniform(reshadefx::uniform_info uniformInfo);
         void virtual update(void* mappedBuffer) override;
         virtual ~MouseDeltaUniform();
+    };
+
+    class MouseWheelUniform : public ReshadeUniform
+    {
+    public:
+        MouseWheelUniform(reshadefx::uniform_info uniformInfo);
+        void virtual update(void* mappedBuffer) override;
+        virtual ~MouseWheelUniform();
+
+    private:
+        float min = 0.0f;
+        float max = 0.0f;
+        float step = 1.0f;
+        float current = 0.0f;
+    };
+
+    class OverlayOpenUniform : public ReshadeUniform
+    {
+    public:
+        OverlayOpenUniform(reshadefx::uniform_info uniformInfo);
+        void virtual update(void* mappedBuffer) override;
+        virtual ~OverlayOpenUniform();
+    };
+
+    class OverlayActiveUniform : public ReshadeUniform
+    {
+    public:
+        OverlayActiveUniform(reshadefx::uniform_info uniformInfo);
+        void virtual update(void* mappedBuffer) override;
+        virtual ~OverlayActiveUniform();
+    };
+
+    class OverlayHoveredUniform : public ReshadeUniform
+    {
+    public:
+        OverlayHoveredUniform(reshadefx::uniform_info uniformInfo);
+        void virtual update(void* mappedBuffer) override;
+        virtual ~OverlayHoveredUniform();
     };
 
     class DepthUniform : public ReshadeUniform

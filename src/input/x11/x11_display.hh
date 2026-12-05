@@ -34,6 +34,13 @@ namespace VKIntox
     // active=false to unmap everything.
     void x11UpdateInputShields(const InputRect* rects, int count, bool active);
 
+    // Give keyboard/pointer focus to a layer-owned input window while the
+    // overlay is up. SDL, Wine and translation layers release their active
+    // pointer grabs on focus loss; without that, the game keeps receiving raw
+    // buttons and no window-level shield can stop it. Focus returns to the
+    // game window when the overlay closes.
+    void x11SetOverlayFocus(bool active);
+
     // Takes a server-side keyboard grab on the game window while the overlay
     // consumes keys (a text field or popup has focus), and releases it
     // otherwise. Only ever engaged there: a grab transition makes Wine read

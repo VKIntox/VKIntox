@@ -544,11 +544,101 @@ namespace VKIntox
         return target;
     }
 
+    static VkRect2D computeTrackedDepthArea(const LogicalDevice::DepthScopeTrackingState& scope,
+                                            const LogicalDevice::CommandBufferDrawState* draw,
+                                            const DepthState& depth)
+    {
+        VkRect2D area = depthClampArea(scope.renderArea, depth.extent);
+        if (area.extent.width == 0 || area.extent.height == 0)
+            area = {{0, 0}, {depth.extent.width, depth.extent.height}};
+
+        if (draw)
+        {
+            if (draw->scissorValid)
+                area = depthIntersectAreas(area, depthClampArea(draw->scissor, depth.extent));
+            if (draw->viewportValid)
+                area = depthIntersectAreas(area,
+                                           depthClampArea(depthViewportArea(draw->viewport), depth.extent));
+        }
+
+        if (area.extent.width == 0 || area.extent.height == 0)
+            area = depthClampArea(scope.renderArea, depth.extent);
+        if (area.extent.width == 0 || area.extent.height == 0)
+            area = {{0, 0}, {depth.extent.width, depth.extent.height}};
+        return area;
+    }
+
+    void updateTrackedDepthArea(LogicalDevice* logicalDevice, VkCommandBuffer commandBuffer)
+    {
+        if (!logicalDevice)
+            return;
+
+        auto scopeIt = logicalDevice->commandBufferDepthStates.find(commandBuffer);
+        if (scopeIt == logicalDevice->commandBufferDepthStates.end() || !scopeIt->second.inRenderScope)
+            return;
+
+        auto& scopeState = scopeIt->second;
+        if (!hasDepthState(scopeState.depthState))
+            return;
+
+        auto drawIt = logicalDevice->commandBufferDrawStates.find(commandBuffer);
+        const LogicalDevice::CommandBufferDrawState* draw =
+            drawIt != logicalDevice->commandBufferDrawStates.end() ? &drawIt->second : nullptr;
+
+        const VkRect2D area = computeTrackedDepthArea(scopeState, draw, scopeState.depthState);
+        const bool changed = !scopeState.depthState.activeAreaValid
+            || scopeState.depthState.activeArea.offset.x != area.offset.x
+            || scopeState.depthState.activeArea.offset.y != area.offset.y
+            || scopeState.depthState.activeArea.extent.width != area.extent.width
+            || scopeState.depthState.activeArea.extent.height != area.extent.height;
+
+        scopeState.depthState.activeArea = area;
+        scopeState.depthState.activeAreaValid = true;
+
+        if (changed)
+        {
+            VKINTOX_LOG_DEBUG([&](std::string& s) {
+                s = "depth active area: " + std::to_string(area.extent.width) + "x"
+                    + std::to_string(area.extent.height) + " at "
+                    + std::to_string(area.offset.x) + "," + std::to_string(area.offset.y)
+                    + " of " + std::to_string(scopeState.depthState.extent.width) + "x"
+                    + std::to_string(scopeState.depthState.extent.height);
+            });
+        }
+
+        if (logicalDevice->activeDepthState.image == scopeState.depthState.image
+            && logicalDevice->activeDepthState.imageView == scopeState.depthState.imageView)
+        {
+            logicalDevice->activeDepthState.activeArea = area;
+            logicalDevice->activeDepthState.activeAreaValid = true;
+        }
+
+        if (logicalDevice->bestDepthCandidate.valid
+            && logicalDevice->bestDepthCandidate.depthState.image == scopeState.depthState.image
+            && logicalDevice->bestDepthCandidate.depthState.imageView == scopeState.depthState.imageView)
+        {
+            logicalDevice->bestDepthCandidate.depthState.activeArea = area;
+            logicalDevice->bestDepthCandidate.depthState.activeAreaValid = true;
+        }
+
+        if (!changed || !depthAreaNeedsStretch(scopeState.depthState))
+            return;
+
+        for (auto& [handle, swapchain] : swapchainMap)
+        {
+            if (!swapchain || swapchain->logicalDevice != logicalDevice)
+                continue;
+            if (!swapchain->depthResolveUsesShader && !swapchain->depthResolveMsaaTransform)
+                swapchain->depthReallocPending = true;
+        }
+    }
+
     void beginTrackedDepthScope(LogicalDevice* logicalDevice,
                                 VkCommandBuffer commandBuffer,
                                 const DepthState& depthState,
                                 DepthSnapshotTarget snapshotTarget,
-                                VkImageLayout depthFinalLayout)
+                                VkImageLayout depthFinalLayout,
+                                VkRect2D renderArea)
     {
         logicalDevice->pendingTransferLinkedDepthScopes.erase(commandBuffer);
         auto& scopeState = logicalDevice->commandBufferDepthStates[commandBuffer];
@@ -557,6 +647,8 @@ namespace VKIntox
         scopeState.snapshotTarget = snapshotTarget;
         scopeState.drawCount = 0;
         scopeState.depthFinalLayout = depthFinalLayout;
+        scopeState.renderArea = renderArea;
+        updateTrackedDepthArea(logicalDevice, commandBuffer);
     }
 
     void countTrackedDepthDraw(LogicalDevice* logicalDevice, VkCommandBuffer commandBuffer, uint32_t drawCount,
@@ -576,6 +668,7 @@ namespace VKIntox
         if (scopeIt == logicalDevice->commandBufferDepthStates.end() || !scopeIt->second.inRenderScope)
             return;
 
+        updateTrackedDepthArea(logicalDevice, commandBuffer);
         scopeIt->second.drawCount += drawCount;
     }
 
@@ -1060,8 +1153,9 @@ namespace VKIntox
     {
         LogicalDevice* logicalDevice = logicalSwapchain->logicalDevice;
         const bool isMsaa = depth.samples != VK_SAMPLE_COUNT_1_BIT;
+        const bool needsStretch = depthAreaNeedsStretch(depth);
         const bool useShaderResolve = !isMsaa
-            && (depth.observedLayout == VK_IMAGE_LAYOUT_GENERAL || depthTransformRequested());
+            && (depth.observedLayout == VK_IMAGE_LAYOUT_GENERAL || depthTransformRequested() || needsStretch);
         // MSAA depth resolve via depth-stencil resolve subpass (core 1.2). Works
         // for both GENERAL and non-GENERAL layouts: when GENERAL, we barrier the
         // source to attachment-optimal before the resolve subpass and restore after.
@@ -1070,7 +1164,7 @@ namespace VKIntox
         // a transform can't ride the hardware resolve, so msaa sources resolve
         // into the intermediate and a second subpass transforms it in the same
         // render pass.
-        const bool useMsaaTransform = useMsaaResolve && depthTransformRequested();
+        const bool useMsaaTransform = useMsaaResolve && (depthTransformRequested() || needsStretch);
         logicalSwapchain->depthResolveUsesShader = useShaderResolve;
         logicalSwapchain->depthResolveIsMsaa = useMsaaResolve;
         logicalSwapchain->depthResolveMsaaTransform = useMsaaTransform;
@@ -1079,7 +1173,8 @@ namespace VKIntox
                       + std::string(useShaderResolve ? "shader" : (useMsaaTransform ? "msaa+transform" : (useMsaaResolve ? "msaa" : "copy")))
                       + " observedLayout=" + convertToString(depth.observedLayout)
                       + " samples=" + std::to_string(depth.samples)
-                      + " transform=" + std::string(depthTransformRequested() ? "yes" : "no"));
+                      + " transform=" + std::string(depthTransformRequested() ? "yes" : "no")
+                      + " stretch=" + std::string(needsStretch ? "yes" : "no"));
         // The MSAA subpass and 1-sample transfer-copy paths keep the native depth
         // format. Only the 1-sample+GENERAL shader fallback uses R32_SFLOAT.
         logicalSwapchain->depthResolveFormat = useShaderResolve ? VK_FORMAT_R32_SFLOAT : depth.format;
@@ -1255,7 +1350,7 @@ namespace VKIntox
                 VkPushConstantRange depthPushConstantRange = {};
                 depthPushConstantRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
                 depthPushConstantRange.offset = 0;
-                depthPushConstantRange.size = sizeof(int32_t) * 5;
+                depthPushConstantRange.size = sizeof(int32_t) * 12;
 
                 logicalSwapchain->depthResolvePipelineLayout = createGraphicsPipelineLayout(
                     logicalDevice,
@@ -1312,7 +1407,7 @@ namespace VKIntox
         VkPushConstantRange depthPushConstantRange = {};
         depthPushConstantRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         depthPushConstantRange.offset = 0;
-        depthPushConstantRange.size = sizeof(int32_t) * 5; // 20 bytes: depthMode + invertDepth + normalize + flipDepth + flopDepth
+        depthPushConstantRange.size = sizeof(int32_t) * 12;
 
         logicalSwapchain->depthResolvePipelineLayout = createGraphicsPipelineLayout(
             logicalDevice,
@@ -1574,12 +1669,13 @@ namespace VKIntox
         }
 
         const bool isMsaa = depth.samples != VK_SAMPLE_COUNT_1_BIT;
+        const bool needsStretch = depthAreaNeedsStretch(depth);
         const bool useShaderResolve = !isMsaa
-            && (depth.observedLayout == VK_IMAGE_LAYOUT_GENERAL || depthTransformRequested());
+            && (depth.observedLayout == VK_IMAGE_LAYOUT_GENERAL || depthTransformRequested() || needsStretch);
         const bool wantsMsaaResolve = isMsaa
             && (logicalSwapchain->logicalDevice->supportedDepthResolveModes & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
         // must mirror initializeDepthResolveLayout, or every present rebuilds
-        const bool wantsMsaaTransform = wantsMsaaResolve && depthTransformRequested();
+        const bool wantsMsaaTransform = wantsMsaaResolve && (depthTransformRequested() || needsStretch);
         const VkFormat wantedResolveFormat = useShaderResolve ? VK_FORMAT_R32_SFLOAT : depth.format;
 
         // SOURCE-VIEW CHANGE DETECTION (Critical Bug 1, 2, 4 fix):

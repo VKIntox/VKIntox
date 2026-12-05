@@ -88,8 +88,30 @@ static std::atomic<double> g_lastPointerY{-1.0};
 
 static bool pointerBlocked()
 {
-    return VKIntox::isInputBlockedAt((float)g_lastPointerX.load(std::memory_order_acquire),
-                                     (float)g_lastPointerY.load(std::memory_order_acquire));
+    // Used by the keyboard gate and xdg_toplevel request filter, where there
+    // is no pointer proxy to classify. The overlay is modal while visible.
+    return VKIntox::isInputBlocked();
+}
+
+// GTK/WebKit install their own keyboard/pointer listeners on the same display.
+// They are not the game's input stream, and wrapping them feeds WebKit keymaps
+// into the game's xkb context. When the game's input has been cleaned up, a
+// late keymap then dereferences a dead context and takes the process down.
+// Leave foreign toolkit proxies alone; SDL/GLFW game listeners still wrap.
+static bool foreignToolkitCallback(void* callback)
+{
+    if (!callback)
+        return false;
+
+    Dl_info info{};
+    if (dladdr(callback, &info) == 0 || !info.dli_fname)
+        return false;
+
+    const char* name = std::strrchr(info.dli_fname, '/');
+    name = name ? name + 1 : info.dli_fname;
+    return std::strncmp(name, "libgtk-", 7) == 0
+        || std::strncmp(name, "libgdk-", 7) == 0
+        || std::strncmp(name, "libwebkit", 9) == 0;
 }
 
 // ── Game listener storage ────────────────────────────────────────────────────
@@ -215,6 +237,20 @@ static PointerInputState* pointerState(void* proxy)
     return it != pointerStates.end() ? &it->second : nullptr;
 }
 
+static bool pointerBlockedFor(void* proxy)
+{
+    // Block the whole game window while the overlay is visible, but never a
+    // foreign surface (GTK/WebKit windows, popups) that happens to share the
+    // display. The capture subsurface covers the game, so a pointer focus on
+    // it or on the game's own surface is the game's input.
+    const PointerInputState* state = pointerState(proxy);
+    const void* surface = state ? state->focusSurface : nullptr;
+    if (surface && surface != VKIntox::getWaylandSurface() && !isOverlaySurface(surface))
+        return false;
+    return VKIntox::isInputBlocked();
+}
+
+
 static void toGameCoords(const void* surface, double sx, double sy, double& gx, double& gy)
 {
     if (isOverlaySurface(surface))
@@ -282,7 +318,7 @@ static bool handlePointerMotion(void* proxy, double sx, double sy)
         return false;
     if (state->pressOwner == PressOwner::none && isOverlaySurface(surface))
         return false;
-    if (state->pressOwner == PressOwner::none && VKIntox::isInputBlockedAt((float)gx, (float)gy))
+    if (state->pressOwner == PressOwner::none && pointerBlockedFor(proxy))
         return false;
     return true;
 }
@@ -290,6 +326,8 @@ static bool handlePointerMotion(void* proxy, double sx, double sy)
 static bool handlePointerButton(void* proxy, uint32_t button, uint32_t state)
 {
     const bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (!pressed)
+        VKIntox::noteWaylandWindowOperationEnd();
     VKIntox::mirrorButtonState(button, pressed);
 
     PointerInputState* sp = pointerState(proxy);
@@ -297,7 +335,7 @@ static bool handlePointerButton(void* proxy, uint32_t button, uint32_t state)
     {
         const void* surface = sp ? sp->focusSurface : nullptr;
         const bool overlayOwns = isOverlaySurface(surface)
-            || ((!sp || sp->pressOwner == PressOwner::none) && pointerBlocked());
+            || ((!sp || sp->pressOwner == PressOwner::none) && pointerBlockedFor(proxy));
         if (sp)
             sp->pressOwner = overlayOwns ? PressOwner::overlay : PressOwner::game;
         return !overlayOwns;
@@ -321,7 +359,7 @@ static bool pointerEventWithheld(void* proxy)
         if (isOverlaySurface(state->focusSurface))
             return true;
     }
-    return pointerBlocked();
+    return pointerBlockedFor(proxy);
 }
 
 static bool handlePointerAxis(void* proxy, uint32_t axis, double value)
@@ -776,6 +814,10 @@ int wl_proxy_add_listener(struct wl_proxy* proxy,
         auto* gameListener = (const wl_keyboard_listener*)implementation;
         auto* kb = (wl_keyboard*)proxy;
 
+        if (foreignToolkitCallback(reinterpret_cast<void*>(gameListener->keymap))
+            || foreignToolkitCallback(reinterpret_cast<void*>(gameListener->key)))
+            return real(proxy, implementation, data);
+
         {
             std::lock_guard<std::mutex> lock(gameDataMutex);
             GameKeyboardData gkd;
@@ -815,9 +857,16 @@ wl_proxy* wl_proxy_marshal_array_flags(struct wl_proxy* proxy,
     //   5: move
     //   6: resize
     const char* cls = wl_proxy_get_class(proxy);
-    if (pointerBlocked() && cls && std::strcmp(cls, "xdg_toplevel") == 0 &&
-        (opcode == 4 || opcode == 5 || opcode == 6))
+    if (cls && std::strcmp(cls, "xdg_toplevel") == 0 && (opcode == 5 || opcode == 6))
     {
+        // 5 = move, 6 = resize. Let the compositor take the pointer; the
+        // capture surface is suspended until the drag ends.
+        VKIntox::noteWaylandWindowOperation();
+    }
+    if (pointerBlocked() && cls && std::strcmp(cls, "xdg_toplevel") == 0 && opcode == 4)
+    {
+        // show_window_menu is the only toplevel request that would leave the
+        // overlay under a compositor popup; move/resize must pass through.
         return nullptr;
     }
 
@@ -829,6 +878,13 @@ wl_proxy* wl_proxy_marshal_array_flags(struct wl_proxy* proxy,
         {
             if (opcode == 6) // commit
             {
+                // Only gate the game's own surface. GTK/WebKit and other
+                // helpers put their surfaces on the same display; holding their
+                // commits behind an open game syncobj sequence freezes them.
+                wl_surface* gameSurface = VKIntox::getWaylandSurface();
+                if (gameSurface == nullptr || proxy != reinterpret_cast<struct wl_proxy*>(gameSurface))
+                    return real(proxy, opcode, iface, version, flags, args);
+
                 const uint32_t id = wl_proxy_get_id(proxy);
                 VKIntox::WaylandSyncobjGate::beginCommit(id);
                 struct wl_proxy* result = real(proxy, opcode, iface, version, flags, args);
@@ -975,6 +1031,9 @@ int wl_proxy_add_dispatcher(struct wl_proxy* proxy,
     if (std::strcmp(cls, "wl_keyboard") == 0)
     {
         auto* kb = static_cast<wl_proxy*>(proxy);
+
+        if (foreignToolkitCallback(reinterpret_cast<void*>(dispatcher_func)))
+            return real(proxy, dispatcher_func, dispatcher_data, data);
 
         {
             std::lock_guard<std::mutex> lock(gameDataMutex);

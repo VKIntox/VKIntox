@@ -109,8 +109,8 @@ static void testFace(const char* name, int expected_axes, float wght_min, float 
     expect(std::fabs(stbtt_GetVariationAxisMin(&info, wi) - wght_min) < 0.5f, "wght min matches");
     expect(std::fabs(stbtt_GetVariationAxisDefault(&info, wi) - wght_def) < 0.5f, "wght default matches");
     expect(std::fabs(stbtt_GetVariationAxisMax(&info, wi) - wght_max) < 0.5f, "wght max matches");
-    expect(axisIndex(&info, TAG('R', 'O', 'N', 'D')) >= 0 == has_rond, "ROND axis presence matches");
-    expect(axisIndex(&info, TAG('w', 'd', 't', 'h')) >= 0 == has_wdth, "wdth axis presence matches");
+    expect((axisIndex(&info, TAG('R', 'O', 'N', 'D')) >= 0) == has_rond, "ROND axis presence matches");
+    expect((axisIndex(&info, TAG('w', 'd', 't', 'h')) >= 0) == has_wdth, "wdth axis presence matches");
 
     const int gH = stbtt_FindGlyphIndex(&info, 'H');
     expect(gH > 0, "glyph 'H' resolves");

@@ -71,11 +71,17 @@ namespace VKIntox
     // One deferred destruction. The function closes over whatever it needs, so
     // the queue stays ignorant of handle types entirely -- adding a new kind of
     // resource to defer costs nothing here.
+    struct LogicalDevice;
+
     struct DeferredRelease
     {
         DestroyPhase           phase;
         uint64_t               sequence;  // registration order, so ties are FIFO
         std::function<void()> release;
+        // Releases are stamped with the device that owns the handles. A webview
+        // or second instance can tear down while the game is still presenting;
+        // flushing every device's releases from that teardown is a use-after-free.
+        LogicalDevice*         owner = nullptr;
     };
 
     // Resources are handed to the queue on scope exit and actually destroyed at a
@@ -91,27 +97,36 @@ namespace VKIntox
     public:
         static DeferredDestroyQueue& instance();
 
-        // Registers a destruction, to run at or before the next flush.
-        void push(DestroyPhase phase, std::function<void()> release);
+        // Registers a destruction, to run at or before the next flush. owner is
+        // the device whose handles are being released; null is a process-wide
+        // release that only a global flush should run.
+        void push(DestroyPhase phase, std::function<void()> release, LogicalDevice* owner = nullptr);
 
-        // Runs every pending release, highest phase first, and within a phase in
-        // reverse registration order so a dependent object goes before the thing
-        // it depends on. Safe to call when nothing is pending.
-        void flush();
+        // Runs every pending release when owner is null. With an owner, runs
+        // only that device's releases, highest phase first, and within a phase
+        // in reverse registration order so a dependent object goes before the
+        // thing it depends on. Safe to call when nothing is pending.
+        void flush(LogicalDevice* owner = nullptr);
 
         // Number of releases still waiting. Tests assert this reaches zero after a
         // teardown, which is the only way to catch a double-free or a leak of
         // driver objects that the layer silently forgot about.
-        size_t pending() const
+        size_t pending(LogicalDevice* owner = nullptr) const
         {
             std::lock_guard<std::mutex> lock(pendingMutex);
-            return pendingReleases.size();
+            if (owner == nullptr)
+                return pendingReleases.size();
+            size_t count = 0;
+            for (const DeferredRelease& release : pendingReleases)
+                if (release.owner == owner)
+                    ++count;
+            return count;
         }
 
         // Drops pending releases without running them. Only for the case where
         // the device is already gone, so calling Vulkan would be undefined; a
         // leak at that point is preferable to a crash during teardown.
-        void discard();
+        void discard(LogicalDevice* owner = nullptr);
 
     private:
         DeferredDestroyQueue() = default;
@@ -133,6 +148,18 @@ namespace VKIntox
     // completes would park the caller forever; false means the wait ran out.
     bool waitQueueIdleBounded(LogicalDevice* logicalDevice, const char* reason,
                               uint32_t timeoutMs = kQueueIdleTimeoutMs);
+
+    // Calls QueueSubmit under the device's submit mutex. Every layer-side and
+    // intercepted application submission goes through here, so the bounded
+    // queue-idle probe cannot race the app on the same VkQueue.
+    VkResult submitToQueue(LogicalDevice* logicalDevice, VkQueue queue, uint32_t submitCount,
+                           const VkSubmitInfo* pSubmits, VkFence fence);
+
+    // Presents share the submit mutex: Vulkan's external-synchronization rule
+    // covers every host access to a VkQueue, including framegen's internal
+    // presents racing the app's render submits.
+    VkResult presentToQueue(LogicalDevice* logicalDevice, VkQueue queue,
+                            const VkPresentInfoKHR* pPresentInfo);
 
     // records one submitted batch in the device's small submit journal; the
     // image index is a label for the dump, not a real image when unknown

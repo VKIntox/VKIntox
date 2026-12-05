@@ -432,6 +432,78 @@ namespace VKIntox
         XFlush(g_display);
     }
 
+    static Window g_focusWindow = 0;
+    static Window g_focusRestore = 0;
+    static bool g_overlayPointerGrab = false;
+
+    void x11SetOverlayFocus(bool active)
+    {
+        if (x11Display() == nullptr)
+            return;
+
+        if (active)
+        {
+            const Window gameWindow = (Window)x11GameWindow();
+            if (gameWindow == 0)
+                return;
+
+            // A root child, not a child of the game: SDL only reports focus
+            // loss for its own toplevel, and it is that FocusOut which makes
+            // it release the active pointer grab / relative-mouse raw mode.
+            if (!g_focusWindow)
+            {
+                XSetWindowAttributes attributes{};
+                attributes.override_redirect = True;
+                g_focusWindow = XCreateWindow(g_display, DefaultRootWindow(g_display),
+                                              0, 0, 1, 1, 0, CopyFromParent, InputOnly,
+                                              CopyFromParent, CWOverrideRedirect, &attributes);
+                if (g_focusWindow)
+                {
+                    XMapWindow(g_display, g_focusWindow);
+                    XFlush(g_display);
+                }
+            }
+
+            if (g_focusWindow)
+                XSetInputFocus(g_display, g_focusWindow, RevertToParent, CurrentTime);
+            g_focusRestore = gameWindow;
+
+            // Once focus loss has released the game's grab, take the pointer
+            // ourselves. Raw XI2 events still reach the overlay's own listener;
+            // the game no longer gets core buttons or motion.
+            if (!g_overlayPointerGrab)
+            {
+                const int status = XGrabPointer(g_display, g_focusWindow ? g_focusWindow : gameWindow,
+                                                False,
+                                                ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                                                GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+                if (status == GrabSuccess)
+                {
+                    g_overlayPointerGrab = true;
+                    Logger::debug("X11 input: overlay pointer grab on");
+                }
+            }
+            XFlush(g_display);
+            return;
+        }
+
+        if (g_overlayPointerGrab)
+        {
+            XUngrabPointer(g_display, CurrentTime);
+            g_overlayPointerGrab = false;
+            Logger::debug("X11 input: overlay pointer grab off");
+        }
+        if (g_focusRestore)
+            XSetInputFocus(g_display, g_focusRestore, RevertToParent, CurrentTime);
+        if (g_focusWindow)
+        {
+            XDestroyWindow(g_display, g_focusWindow);
+            g_focusWindow = 0;
+        }
+        g_focusRestore = 0;
+        XFlush(g_display);
+    }
+
     bool x11GrabActive()
     {
         return g_keyboardGrabActive.load(std::memory_order_acquire);

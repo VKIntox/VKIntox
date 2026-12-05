@@ -48,6 +48,13 @@ namespace VKIntox
     // letting the pointer pass through to the game.
     void setWaylandInputSurfaceRects(const InputRect* rects, int count);
 
+    // The compositor's interactive move/resize must not fight the capture
+    // subsurface; keep its region empty until the drag ends.
+    void noteWaylandWindowOperation();
+    void noteWaylandWindowOperationEnd();
+    bool waylandWindowOperationActive();
+
+
     // Call once at the start of each frame to allow a fresh dispatch.
     // Without this, dispatchWaylandInputEvents() deduplicates within a frame.
     void beginWaylandInputFrame();

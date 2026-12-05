@@ -10,27 +10,44 @@ namespace VKIntox
 {
     DeferredDestroyQueue& DeferredDestroyQueue::instance()
     {
-        // function-local static rather than a namespace-scope object: the queue is
-        // touched from static destructors during layer teardown, and a global would
-        // already be destroyed by then, which is the classic exit-time-order fiasco
-        static DeferredDestroyQueue queue;
-        return queue;
+        // Intentionally leaked. deviceMap is a namespace-scope static whose
+        // destructor runs after a function-local queue would have been destroyed;
+        // ImGuiOverlay::~ImGuiOverlay still pushes releases from there, which
+        // corrupts the heap. The queue must outlive every static destructor.
+        static DeferredDestroyQueue* queue = new DeferredDestroyQueue();
+        return *queue;
     }
 
-    void DeferredDestroyQueue::push(DestroyPhase phase, std::function<void()> release)
+    void DeferredDestroyQueue::push(DestroyPhase phase, std::function<void()> release, LogicalDevice* owner)
     {
         if (!release)
             return;
         std::lock_guard<std::mutex> lock(pendingMutex);
-        pendingReleases.push_back({phase, nextSequence++, std::move(release)});
+        pendingReleases.push_back({phase, nextSequence++, std::move(release), owner});
     }
 
-    void DeferredDestroyQueue::flush()
+    void DeferredDestroyQueue::flush(LogicalDevice* owner)
     {
         std::vector<DeferredRelease> batch;
         {
             std::lock_guard<std::mutex> lock(pendingMutex);
             if (pendingReleases.empty())
+                return;
+
+            // Keep releases belonging to other devices in the queue. A webview
+            // device teardown must not free the game's still-pending resources.
+            std::vector<DeferredRelease> keep;
+            keep.reserve(pendingReleases.size());
+            for (auto& release : pendingReleases)
+            {
+                if (owner == nullptr || release.owner == owner)
+                    batch.push_back(std::move(release));
+                else
+                    keep.push_back(std::move(release));
+            }
+            pendingReleases.swap(keep);
+
+            if (batch.empty())
                 return;
 
             // Ascending phase, because the phase number is the release order: a
@@ -43,24 +60,21 @@ namespace VKIntox
             // that exact reverse rather than letting the comparator shuffle equal
             // phases, which is why the tie-break is on sequence alone.
             std::stable_sort(
-                pendingReleases.begin(),
-                pendingReleases.end(),
+                batch.begin(),
+                batch.end(),
                 [](const DeferredRelease& a, const DeferredRelease& b) {
                     if (a.phase != b.phase)
                         return static_cast<int>(a.phase) < static_cast<int>(b.phase);
                     return a.sequence > b.sequence;
                 });
-
-            // swap out under the lock, then run the releases after unlocking: a
-            // callback may push again, and holding the lock across it would deadlock
-            batch.swap(pendingReleases);
         }
 
         // logged because "the queue drained" is the difference between deferring
         // and leaking. a run that grows pending without ever dropping it back to
         // zero is silently losing driver objects, and that is invisible from the
         // outside without this line.
-        Logger::debug("[vk-handle] flushing " + std::to_string(batch.size()) + " deferred release(s)");
+        Logger::debug(std::string("[vk-handle] flushing ") + std::to_string(batch.size())
+                      + (owner ? " deferred release(s) for one device" : " deferred release(s)"));
 
         for (auto& release : batch)
         {
@@ -73,10 +87,19 @@ namespace VKIntox
         }
     }
 
-    void DeferredDestroyQueue::discard()
+    void DeferredDestroyQueue::discard(LogicalDevice* owner)
     {
         std::lock_guard<std::mutex> lock(pendingMutex);
-        pendingReleases.clear();
+        if (owner == nullptr)
+        {
+            pendingReleases.clear();
+            return;
+        }
+
+        pendingReleases.erase(
+            std::remove_if(pendingReleases.begin(), pendingReleases.end(),
+                           [owner](const DeferredRelease& release) { return release.owner == owner; }),
+            pendingReleases.end());
     }
 
     void recordSubmittedBatch(LogicalDevice* logicalDevice, const char* kind, uint32_t imageIndex,
@@ -93,6 +116,26 @@ namespace VKIntox
         entry.waitSemaphore   = waitSemaphore;
         entry.signalSemaphore = signalSemaphore;
         entry.fence           = fence;
+    }
+
+    VkResult submitToQueue(LogicalDevice* logicalDevice, VkQueue queue, uint32_t submitCount,
+                           const VkSubmitInfo* pSubmits, VkFence fence)
+    {
+        if (!logicalDevice)
+            return VK_ERROR_DEVICE_LOST;
+
+        std::lock_guard<std::mutex> lock(logicalDevice->queueSubmitMutex);
+        return logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+    }
+
+    VkResult presentToQueue(LogicalDevice* logicalDevice, VkQueue queue,
+                            const VkPresentInfoKHR* pPresentInfo)
+    {
+        if (!logicalDevice)
+            return VK_ERROR_DEVICE_LOST;
+
+        std::lock_guard<std::mutex> lock(logicalDevice->queueSubmitMutex);
+        return logicalDevice->vkd.QueuePresentKHR(queue, pPresentInfo);
     }
 
     bool waitQueueIdleBounded(LogicalDevice* logicalDevice, const char* reason, uint32_t timeoutMs)
@@ -114,7 +157,7 @@ namespace VKIntox
 
         VkSubmitInfo emptySubmit = {};
         emptySubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        VkResult result = logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &emptySubmit, fence);
+        VkResult result = submitToQueue(logicalDevice, logicalDevice->queue, 1, &emptySubmit, fence);
         if (result == VK_SUCCESS)
         {
             result = logicalDevice->vkd.WaitForFences(logicalDevice->device, 1, &fence, VK_TRUE,
@@ -132,7 +175,8 @@ namespace VKIntox
         VkDevice device = logicalDevice->device;
         auto vkd = logicalDevice->vkd;
         DeferredDestroyQueue::instance().push(DestroyPhase::Resource,
-                                              [vkd, device, fence] { vkd.DestroyFence(device, fence, nullptr); });
+                                              [vkd, device, fence] { vkd.DestroyFence(device, fence, nullptr); },
+                                              logicalDevice);
 
         Logger::warn(std::string("bounded queue idle timed out (vkWaitForFences=") + std::to_string(result) + "): "
                      + (reason ? reason : "unspecified")

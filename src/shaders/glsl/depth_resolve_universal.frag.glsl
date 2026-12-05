@@ -19,21 +19,19 @@ layout(location = 0) out float resolvedDepth;
 
 // Push constants for runtime-configurable depth handling
 layout(push_constant) uniform DepthParams {
-    int  depthMode;      // Source channel/mode selection
-    bool invertDepth;    // Invert after reading: depth = 1.0 - depth
-    bool normalize;      // Normalize to [0,1] range if needed
-    bool flipDepth;      // Mirror sampling vertically (uv.y -> 1 - uv.y)
-    bool flopDepth;      // Mirror sampling horizontally (uv.x -> 1 - uv.x)
+    int  depthMode;
+    bool invertDepth;
+    bool normalize;
+    bool flipDepth;
+    bool flopDepth;
+    vec4 sourceRect;
 } depthParams;
 
 void main()
 {
-    // mirror the source before sampling. branchless: mix picks uv or 1-uv per
-    // axis, so a flipped/flopped renderer reads upright depth with no pipeline
-    // rebuild.
-    vec2 uv = textureCoord;
     vec2 mirror = vec2(float(depthParams.flopDepth), float(depthParams.flipDepth));
-    uv = mix(uv, vec2(1.0) - uv, mirror);
+    vec2 local = mix(textureCoord, vec2(1.0) - textureCoord, mirror);
+    vec2 uv = depthParams.sourceRect.xy + local * depthParams.sourceRect.zw;
 
     vec4 texel = textureLod(depthTexture, uv, 0.0);
     float depth = 0.0;

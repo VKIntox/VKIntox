@@ -2,6 +2,7 @@
 #include "framegen/engine.hh"
 
 #include "render/device/logical_device.hh"
+#include "render/device/vk_handle.hh"
 #include "render/resources/format.hh"
 #include "render/swapchain/logical_swapchain.hh"
 #include "overlay/shell/imgui_overlay.hh"
@@ -729,7 +730,7 @@ namespace VKIntox::FrameGen
         submit.pCommandBuffers = &command;
         submit.signalSemaphoreCount = 1;
         submit.pSignalSemaphores = &signal;
-        if (logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS)
+        if (submitToQueue(logicalDevice, logicalDevice->queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS)
         {
             m_warmupFailed.store(true, std::memory_order_release);
             return false;
@@ -794,7 +795,7 @@ namespace VKIntox::FrameGen
             fallback.pWaitSemaphores = nullptr;
         }
         const auto presentComposited = [&]() -> VkResult {
-            return logicalDevice->vkd.QueuePresentKHR(queue, &fallback);
+            return presentToQueue(logicalDevice, queue, &fallback);
         };
         if (!m_ready.load())
         {
@@ -823,7 +824,7 @@ namespace VKIntox::FrameGen
             VkPresentInfoKHR info = fallback;
             info.waitSemaphoreCount = 1;
             info.pWaitSemaphores = &pass.presentSemaphore;
-            return logicalDevice->vkd.QueuePresentKHR(queue, &info);
+            return presentToQueue(logicalDevice, queue, &info);
         };
         const uint32_t ours = logicalDevice->queueFamilyIndex;
         const uint32_t external = externalQueueFamily();
@@ -1188,7 +1189,7 @@ namespace VKIntox::FrameGen
         submitInfo.pCommandBuffers = &uploadCmd;
         submitInfo.signalSemaphoreCount = 2;
         submitInfo.pSignalSemaphores = signalSemaphores;
-        vr = logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &submitInfo, VK_NULL_HANDLE);
+        vr = submitToQueue(logicalDevice, logicalDevice->queue, 1, &submitInfo, VK_NULL_HANDLE);
         if (vr != VK_SUCCESS)
         {
             Logger::err("FG: upload submit failed (" + std::to_string(vr) + ")");
@@ -1312,7 +1313,7 @@ namespace VKIntox::FrameGen
                 submit.pCommandBuffers = &command;
                 submit.signalSemaphoreCount = 1;
                 submit.pSignalSemaphores = &signal;
-                if (logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS)
+                if (submitToQueue(logicalDevice, logicalDevice->queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS)
                     return VK_ERROR_UNKNOWN;
 
                 VkPresentInfoKHR info{};
@@ -1322,7 +1323,7 @@ namespace VKIntox::FrameGen
                 info.swapchainCount = 1;
                 info.pSwapchains = &swapchain->handle;
                 info.pImageIndices = &targetIndex;
-                const VkResult result = logicalDevice->vkd.QueuePresentKHR(queue, &info);
+                const VkResult result = presentToQueue(logicalDevice, queue, &info);
                 if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
                     return result;
             }
@@ -1420,7 +1421,7 @@ namespace VKIntox::FrameGen
             innerSubmit.signalSemaphoreCount = 1;
             innerSubmit.pSignalSemaphores = &inner.copySemaphore;
 
-            vr = logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &innerSubmit, VK_NULL_HANDLE);
+            vr = submitToQueue(logicalDevice, logicalDevice->queue, 1, &innerSubmit, VK_NULL_HANDLE);
             if (vr != VK_SUCCESS)
             {
                 Logger::err("FG: inner copy submit failed (" + std::to_string(vr) + ")");
@@ -1439,7 +1440,7 @@ namespace VKIntox::FrameGen
             innerPresent.swapchainCount = 1;
             innerPresent.pSwapchains = &swapchain->handle;
             innerPresent.pImageIndices = &targetIndex;
-            VkResult presentResult = logicalDevice->vkd.QueuePresentKHR(queue, &innerPresent);
+            VkResult presentResult = presentToQueue(logicalDevice, queue, &innerPresent);
             if (presentResult != VK_SUCCESS && presentResult != VK_SUBOPTIMAL_KHR)
             {
                 Logger::err("FG: inner present failed (" + std::to_string(presentResult) + ")");

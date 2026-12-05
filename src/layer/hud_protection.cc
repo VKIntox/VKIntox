@@ -194,7 +194,7 @@ namespace VKIntox::Hud
             submitInfo.commandBufferCount = 1;
             submitInfo.pCommandBuffers = &commandBuffer;
             bool success = false;
-            if (device->vkd.QueueSubmit(device->queue, 1, &submitInfo, fence) == VK_SUCCESS)
+            if (submitToQueue(device, device->queue, 1, &submitInfo, fence) == VK_SUCCESS)
             {
                 VkResult waitResult = device->vkd.WaitForFences(device->device, 1, &fence, VK_TRUE, 1000000000ull);
                 success = waitResult == VK_SUCCESS;
@@ -1070,7 +1070,8 @@ namespace VKIntox::Hud
                 [vkd = device->vkd, deviceHandle = device->device, compatible]() {
                     if (compatible != VK_NULL_HANDLE)
                         vkd.DestroyRenderPass(deviceHandle, compatible, nullptr);
-                });
+                },
+                device);
         }
     }
 }
