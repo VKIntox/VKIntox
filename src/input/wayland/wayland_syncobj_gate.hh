@@ -6,7 +6,7 @@ namespace VKIntox
 {
     // Holds foreign window commits out of an open linux-drm-syncobj point
     // sequence: a commit landing between set_acquire_point and the presenter's
-    // own commit is a protocol error, and hyprland kills the connection for it.
+    // own commit is a protocol error, and the compositor kills the connection for it.
     // Only surfaces that carry a syncobj ever arm; everything else is a no-op.
     namespace WaylandSyncobjGate
     {
