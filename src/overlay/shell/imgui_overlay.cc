@@ -56,12 +56,11 @@ namespace VKIntox
             data->DesiredSize.y = std::max(data->DesiredSize.y, OverlayTitleBarHeight() + 1.0f);
         }
 
-        // Backdrop blur tuning. Capture at half resolution, then run a separable
-        // Gaussian with a fixed 9-tap kernel. Each "pass" is a horizontal draw
-        // followed by a vertical draw, so the ping-pong always lands back in
-        // image[0] and the sampled texture never depends on the pass parity.
+        // Backdrop blur tuning. Capture at half resolution, then run a
+        // dual-Kawase pair: a five-tap downsample at doubled UVs followed by an
+        // eight-tap weighted upsample at halved UVs. Equal downsample and
+        // upsample passes land the result back in image[0].
         constexpr uint32_t kBlurDownsample = 2;
-        constexpr float    kBlurSigma = 2.0f;
 
         // Shell appear/disappear. Same clock, rise and bezier as the M3 dialogs
         // so the overlay opens and closes the way every popup does.
@@ -73,10 +72,10 @@ namespace VKIntox
         // Matches the push_constant block in overlay_blur.frag.glsl exactly.
         struct BlurPushConstants
         {
-            float directionX;
-            float directionY;
-            float sigma;
-            float padding;  // matches the shader's std430 padding
+            float halfPixelX;
+            float halfPixelY;
+            float radius;
+            float upsample;  // 0 = blur1, 1 = blur2
         };
     }
 
@@ -1945,13 +1944,16 @@ namespace VKIntox
 
         const ImGuiM3BlurSettings& settings = ImGuiM3GetBlurSettings();
         int passes = settings.passes;
-        if (passes < 1)  passes = 1;
-        if (passes > 10) passes = 10;
-        // Half the configured size as pixel spacing: a 5-wide kernel on each side
-        // of a 9-tap read, repeated, reads as a generous radius rather than a
-        // hard band.
-        const float radius = std::max(0.0f, settings.size) * 0.5f;
-        const float sigma  = kBlurSigma;
+        if (passes < 1) passes = 1;
+        if (passes > 8) passes = 8;
+        const float radius = std::max(0.0f, settings.size);
+        // The first kernel steps one monitor texel and the second a quarter of
+        // one; the capture is half resolution, so halve and eighth it again to
+        // keep the same screen-space step.
+        const float downHalfX = 0.5f / static_cast<float>(blurWidth);
+        const float downHalfY = 0.5f / static_cast<float>(blurHeight);
+        const float upHalfX   = 0.125f / static_cast<float>(blurWidth);
+        const float upHalfY   = 0.125f / static_cast<float>(blurHeight);
 
         auto recordPass = [&](VkFramebuffer framebuffer, VkDescriptorSet source, const BlurPushConstants& pc) {
             VkRenderPassBeginInfo rp{};
@@ -1968,21 +1970,32 @@ namespace VKIntox
             vkd.CmdEndRenderPass(cmd);
         };
 
-        // Horizontal into image[1], then vertical back into image[0]. Pairs keep
-        // the final image fixed at image[0] regardless of `passes` parity, so the
-        // ImGui texture registered above never has to be rebuilt.
+        // Downsample ping-pong, then the matching upsample chain. Equal pass
+        // counts make the final image image[0], so the ImGui texture registered
+        // above never has to be rebuilt.
+        VkDescriptorSet source = r.sourceSet[0];
         for (int p = 0; p < passes; ++p)
         {
+            const int target = (p % 2 == 0) ? 1 : 0;
             BlurPushConstants pc{};
-            pc.directionX = radius / static_cast<float>(blurWidth);
-            pc.directionY = 0.0f;
-            pc.sigma      = sigma;
-            recordPass(r.framebuffer[1], r.sourceSet[0], pc);
+            pc.halfPixelX = downHalfX;
+            pc.halfPixelY = downHalfY;
+            pc.radius     = radius;
+            pc.upsample   = 0.0f;
+            recordPass(r.framebuffer[target], source, pc);
+            source = r.sourceSet[target];
+        }
 
-            pc.directionX = 0.0f;
-            pc.directionY = radius / static_cast<float>(blurHeight);
-            pc.sigma      = sigma;
-            recordPass(r.framebuffer[0], r.sourceSet[1], pc);
+        for (int p = 0; p < passes; ++p)
+        {
+            const int target = 1 - ((p + passes) % 2);
+            BlurPushConstants pc{};
+            pc.halfPixelX = upHalfX;
+            pc.halfPixelY = upHalfY;
+            pc.radius     = radius;
+            pc.upsample   = 1.0f;
+            recordPass(r.framebuffer[target], source, pc);
+            source = r.sourceSet[target];
         }
     }
 
