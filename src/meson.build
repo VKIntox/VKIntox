@@ -164,7 +164,8 @@ configure_file(output: 'version.hh',
 # which conflicts with the rest codebase with with Meson --unity=on option
 keyboard_input_x11_lib = static_library('keyboard_input_x11', 'input/x11/keyboard_input_x11.cc', include_directories: [include_directories('.')])
 mouse_input_lib = static_library('mouse_input', 'input/common/mouse_input.cc', include_directories: [include_directories('.')])
-input_blocker_lib = static_library('input_blocker', 'input/common/input_blocker.cc', include_directories: [include_directories('.')])
+input_blocker_lib = static_library('input_blocker', ['input/common/input_blocker.cc', 'input/sdl/sdl_event_gate.cc'],
+    include_directories: [include_directories('.')])
 
 # X11 input backends. The shared connection (x11_display) owns the single event
 # queue; keyboard and mouse register callbacks into it and the blocker grabs on
@@ -452,6 +453,14 @@ x11_input_handoff_tests = executable('vkintox-x11-input-handoff-tests',
     dependencies : [x11_dep, xtst_dep, libdl_dep],
     include_directories : [source_inc])
 test('x11 input handoff', x11_input_handoff_tests, args: [vkintox_lib.full_path()])
+
+# SDL3 games: events are dropped in the game's own queue. Uses the system's
+# SDL3 at runtime and skips without it.
+sdl_input_gate_tests = executable('vkintox-sdl-input-gate-tests',
+    'tests/sdl_input_gate_test.cc',
+    dependencies : [x11_dep, xtst_dep, libdl_dep],
+    include_directories : [source_inc])
+test('sdl input gate', sdl_input_gate_tests, args: [vkintox_lib.full_path()])
 
 # Keyed uniforms: the held-key query against the layer's real keyboard state,
 # with keys injected through XTest. Opt in with VKINTOX_KEY_TEST=1.
