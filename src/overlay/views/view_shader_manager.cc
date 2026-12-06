@@ -362,6 +362,7 @@ namespace VKIntox
                                 emptyIcon * 0.56f,
                                 ImGuiM3ColorU32(ImGuiM3Role_OnSurfaceVariant));
             }
+            ImGui::Dummy(ImVec2(emptyIcon, emptyIcon));
             ImGui::SameLine(0.0f, 12.0f * d);
             ImGui::BeginGroup();
             ImGui::PushFont(ImGuiM3FontBold(),
