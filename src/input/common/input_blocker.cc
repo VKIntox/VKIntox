@@ -93,11 +93,14 @@ namespace VKIntox
         return marker && *marker && std::strcmp(marker, "0") != 0;
     }
 
-    // keys belong to the interactive shell; the pointer only narrows the mouse
-    static bool sdlInputOwnedByOverlay()
+    // keys belong to the interactive shell; the mouse only to its hitboxes
+    static bool sdlInputOwnedByOverlay(SdlInputKind kind)
     {
-        return blockingEnabled.load(std::memory_order_acquire)
-            && (pointerOverOverlay() || overlayOwnsKeyboard());
+        if (!blockingEnabled.load(std::memory_order_acquire))
+            return false;
+        if (kind == SdlInputKind::Keyboard)
+            return pointerOverOverlay() || overlayOwnsKeyboard();
+        return pointerOverOverlay();
     }
 
     static void updateSdlGate()

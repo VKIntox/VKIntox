@@ -48,7 +48,7 @@ namespace VKIntox
         using GetFilterFn = bool (*)(EventFilter*, void**);
         using SetFilterFn = void (*)(EventFilter, void*);
 
-        std::atomic<bool (*)()> g_blockNow{nullptr};
+        std::atomic<bool (*)(SdlInputKind)> g_blockNow{nullptr};
         std::atomic<EventFilter> g_gameFilter{nullptr};
         std::atomic<void*> g_gameUserdata{nullptr};
 
@@ -65,14 +65,14 @@ namespace VKIntox
             std::lock_guard<std::mutex> lock(g_stateMutex);
             const auto* header = static_cast<const SdlEventHeader*>(event);
             const auto blockNow = g_blockNow.load(std::memory_order_acquire);
-            const auto blocking = [&] { return blockNow && blockNow(); };
+            const auto blocking = [&](SdlInputKind kind) { return blockNow && blockNow(kind); };
 
             switch (header->type)
             {
                 case sdlKeyDown:
                 {
                     const uint32_t key = static_cast<const SdlKeyEvent*>(event)->scancode;
-                    if (blocking())
+                    if (blocking(SdlInputKind::Keyboard))
                     {
                         g_keysWithheld.insert(key);
                         return false;
@@ -87,12 +87,13 @@ namespace VKIntox
                     return true;
                 case sdlTextEditing:
                 case sdlTextInput:
+                    return !blocking(SdlInputKind::Keyboard);
                 case sdlMouseWheel:
-                    return !blocking();
+                    return !blocking(SdlInputKind::Pointer);
                 case sdlMouseButtonDown:
                 {
                     const uint32_t button = static_cast<const SdlButtonEvent*>(event)->button;
-                    if (blocking())
+                    if (blocking(SdlInputKind::Pointer))
                     {
                         g_buttonsWithheld.insert(button);
                         return false;
@@ -110,7 +111,7 @@ namespace VKIntox
                     // a drag that started in the game (camera) stays the game's
                     if (!g_buttonsInGame.empty())
                         return true;
-                    return g_buttonsWithheld.empty() && !blocking();
+                    return g_buttonsWithheld.empty() && !blocking(SdlInputKind::Pointer);
                 default:
                     return true;
             }
@@ -125,7 +126,7 @@ namespace VKIntox
         }
     } // namespace
 
-    bool sdlEventGateInstall(bool (*blockNow)())
+    bool sdlEventGateInstall(bool (*blockNow)(SdlInputKind))
     {
         static std::mutex mutex;
         std::lock_guard<std::mutex> lock(mutex);
