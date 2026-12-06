@@ -9,6 +9,8 @@
 #include <memory>
 #include <set>
 #include <array>
+#include <stdexcept>
+#include <utility>
 
 #include "render/device/vulkan_include.hh"
 
@@ -26,6 +28,24 @@
 
 namespace VKIntox
 {
+    // scaled render targets do not fit the effect memory budget
+    class EffectOutOfMemory : public std::runtime_error
+    {
+    public:
+        EffectOutOfMemory(std::string message, float attemptedScale,
+                          uint64_t requiredBytes, uint64_t budgetBytes)
+            : std::runtime_error(std::move(message)),
+              attemptedScale(attemptedScale),
+              requiredBytes(requiredBytes),
+              budgetBytes(budgetBytes)
+        {
+        }
+
+        float    attemptedScale = 1.0f;
+        uint64_t requiredBytes = 0;
+        uint64_t budgetBytes = 0;
+    };
+
     class ReshadeEffect : public Effect
     {
     public:
@@ -39,7 +59,8 @@ namespace VKIntox
                       std::string          effectName,
                       std::string          effectPath = "",  // Optional: explicit path to .fx file
                       std::vector<PreprocessorDefinition> customDefs = {},  // Custom preprocessor definitions
-                      bool bakedUniformCodegen = true);
+                      bool bakedUniformCodegen = true,
+                      float renderScaleOverride = 0.0f);
         void virtual applyEffect(uint32_t imageIndex, VkCommandBuffer commandBuffer) override;
         void virtual updateEffect() override;
         void virtual useDepthImage(uint32_t imageIndex, VkImageView depthImageView, VkImageLayout depthImageLayout) override;
@@ -67,7 +88,7 @@ namespace VKIntox
         const std::string& getEffectName() const { return effectName; }
 
     private:
-        LogicalDevice*           logicalDevice;
+        LogicalDevice*           logicalDevice = nullptr;
         std::vector<VkImage>     inputImages;
         std::vector<VkImage>     outputImages;
         std::vector<VkImageView> inputImageViewsSRGB;
@@ -164,7 +185,8 @@ namespace VKIntox
         void          createReshadeModule();
         float         resolveRenderScale() const;
         void          applyRenderScale();
-        VkFormat      convertReshadeFormat(reshadefx::texture_format texFormat);
+        uint64_t      estimateScaledTextureBytes() const;
+        VkFormat      convertReshadeFormat(reshadefx::texture_format texFormat) const;
         VkCompareOp   convertReshadeCompareOp(reshadefx::pass_stencil_func compareOp);
         VkStencilOp   convertReshadeStencilOp(reshadefx::pass_stencil_op stencilOp);
         VkBlendOp     convertReshadeBlendOp(reshadefx::pass_blend_op blendOp);

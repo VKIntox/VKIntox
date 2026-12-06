@@ -55,6 +55,82 @@ namespace VKIntox
 
         using StbiImage = std::unique_ptr<stbi_uc, StbiDeleter>;
 
+        uint64_t formatBytesPerPixel(VkFormat format)
+        {
+            switch (format)
+            {
+            case VK_FORMAT_R8_UNORM:
+            case VK_FORMAT_R8_SNORM:
+            case VK_FORMAT_R8_UINT:
+            case VK_FORMAT_R8_SINT:
+                return 1;
+            case VK_FORMAT_R8G8_UNORM:
+            case VK_FORMAT_R8G8_SNORM:
+            case VK_FORMAT_R8G8_UINT:
+            case VK_FORMAT_R8G8_SINT:
+            case VK_FORMAT_R16_UNORM:
+            case VK_FORMAT_R16_SNORM:
+            case VK_FORMAT_R16_UINT:
+            case VK_FORMAT_R16_SINT:
+            case VK_FORMAT_R16_SFLOAT:
+                return 2;
+            case VK_FORMAT_R8G8B8A8_UNORM:
+            case VK_FORMAT_R8G8B8A8_SNORM:
+            case VK_FORMAT_R8G8B8A8_UINT:
+            case VK_FORMAT_R8G8B8A8_SINT:
+            case VK_FORMAT_R8G8B8A8_SRGB:
+            case VK_FORMAT_B8G8R8A8_UNORM:
+            case VK_FORMAT_B8G8R8A8_SRGB:
+            case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+            case VK_FORMAT_R16G16_UNORM:
+            case VK_FORMAT_R16G16_SNORM:
+            case VK_FORMAT_R16G16_UINT:
+            case VK_FORMAT_R16G16_SINT:
+            case VK_FORMAT_R16G16_SFLOAT:
+            case VK_FORMAT_R32_UINT:
+            case VK_FORMAT_R32_SINT:
+            case VK_FORMAT_R32_SFLOAT:
+                return 4;
+            case VK_FORMAT_R16G16B16A16_UNORM:
+            case VK_FORMAT_R16G16B16A16_SNORM:
+            case VK_FORMAT_R16G16B16A16_UINT:
+            case VK_FORMAT_R16G16B16A16_SINT:
+            case VK_FORMAT_R16G16B16A16_SFLOAT:
+            case VK_FORMAT_R32G32_UINT:
+            case VK_FORMAT_R32G32_SINT:
+            case VK_FORMAT_R32G32_SFLOAT:
+                return 8;
+            case VK_FORMAT_R32G32B32A32_UINT:
+            case VK_FORMAT_R32G32B32A32_SINT:
+            case VK_FORMAT_R32G32B32A32_SFLOAT:
+                return 16;
+            default:
+                // assume the widest target for unknown formats
+                return 16;
+            }
+        }
+
+        uint64_t deviceLocalEffectBudgetBytes(LogicalDevice* logicalDevice)
+        {
+            if (!logicalDevice)
+                return 0;
+
+            VkPhysicalDeviceMemoryProperties props{};
+            logicalDevice->vki.GetPhysicalDeviceMemoryProperties(logicalDevice->physicalDevice, &props);
+            uint64_t total = 0;
+            for (uint32_t i = 0; i < props.memoryHeapCount; ++i)
+            {
+                if (props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                    total += props.memoryHeaps[i].size;
+            }
+
+            // a quarter of vram, leaving room for the game and mako
+            uint64_t budget = total / 4;
+            budget = std::clamp<uint64_t>(budget, 256ull * 1024 * 1024, 2048ull * 1024 * 1024);
+            return budget;
+        }
+
         bool hasFatalCompilerDiagnostics(const std::string& diagnostics)
         {
             return diagnostics.find(" error ") != std::string::npos ||
@@ -522,6 +598,37 @@ namespace VKIntox
         }
     }
 
+    uint64_t ReshadeEffect::estimateScaledTextureBytes() const
+    {
+        uint64_t bytes = 0;
+        for (const auto& texture : module.textures)
+        {
+            if (!texture.semantic.empty())
+                continue;
+
+            const uint64_t bpp = formatBytesPerPixel(convertReshadeFormat(texture.format));
+            const uint32_t depth = texture.dimensions == 3 ? std::max(texture.depth, 1u) : 1u;
+            const uint32_t levels = std::max(texture.levels, 1u);
+            for (uint32_t level = 0; level < levels; ++level)
+            {
+                const uint64_t width = std::max(1u, texture.width >> level);
+                const uint64_t height = std::max(1u, texture.height >> level);
+                bytes += width * height * depth * bpp;
+            }
+        }
+
+        // full-res back buffer is not scaled; reserve one image set
+        bytes += static_cast<uint64_t>(inputImages.size()) * imageExtent.width * imageExtent.height
+            * formatBytesPerPixel(inputOutputFormatUNORM);
+
+        // stencil plus descriptors/pipelines
+        const uint64_t stencilWidth = std::max(1u, static_cast<uint32_t>(std::lround(imageExtent.width * renderScale)));
+        const uint64_t stencilHeight = std::max(1u, static_cast<uint32_t>(std::lround(imageExtent.height * renderScale)));
+        bytes += stencilWidth * stencilHeight * 4;
+        bytes += 16ull * 1024 * 1024;
+        return bytes;
+    }
+
     ReshadeEffect::ReshadeEffect(LogicalDevice*       logicalDevice,
                                  VkFormat             format,
                                  VkColorSpaceKHR      colorSpace,
@@ -532,8 +639,11 @@ namespace VKIntox
                                  std::string          effectName,
                                  std::string          effectPath,
                                  std::vector<PreprocessorDefinition> customDefs,
-                                 bool                 bakedUniformCodegen)
+                                 bool                 bakedUniformCodegen,
+                                 float                renderScaleOverride)
     {
+        try
+        {
         Logger::debug("in creating ReshadeEffect");
 
         this->logicalDevice        = logicalDevice;
@@ -556,13 +666,43 @@ namespace VKIntox
         outputImageViewsSRGB  = createImageViews(logicalDevice, inputOutputFormatSRGB, outputImages);
         outputImageViewsUNORM = createImageViews(logicalDevice, inputOutputFormatUNORM, outputImages);
         Logger::debug("created ImageViews");
+        if (inputImageViewsSRGB.empty() || inputImageViewsUNORM.empty()
+            || outputImageViewsSRGB.empty() || outputImageViewsUNORM.empty())
+        {
+            throw EffectOutOfMemory("out of device memory creating effect image views",
+                                    1.0f, 0, 0);
+        }
 
         createReshadeModule();
 
-        renderScale = resolveRenderScale();
+        renderScale = renderScaleOverride > 0.0f ? renderScaleOverride : resolveRenderScale();
         applyRenderScale();
         if (renderScale != 1.0f)
             Logger::info("[render-scale] " + effectName + " = " + std::to_string(renderScale));
+
+        // reject a scale that cannot fit before touching the allocator
+        const uint64_t estimatedBytes = estimateScaledTextureBytes();
+        const uint64_t budgetBytes = deviceLocalEffectBudgetBytes(logicalDevice);
+        Logger::debug("effect " + effectName + " render scale " + std::to_string(renderScale)
+                      + " estimated texture bytes " + std::to_string(estimatedBytes)
+                      + " budget " + std::to_string(budgetBytes));
+        if (estimatedBytes > budgetBytes)
+        {
+            throw EffectOutOfMemory("effect render targets exceed the device effect budget",
+                                    renderScale, estimatedBytes, budgetBytes);
+        }
+
+        auto firstImageView = [&](VkFormat viewFormat, const std::vector<VkImage>& images,
+                                  VkImageViewType viewType, uint32_t mipLevels) -> VkImageView {
+            std::vector<VkImageView> views = createImageViews(
+                logicalDevice, viewFormat, images, viewType, VK_IMAGE_ASPECT_COLOR_BIT, mipLevels);
+            if (views.empty())
+            {
+                throw EffectOutOfMemory("out of device memory creating effect image views",
+                                        renderScale, estimatedBytes, budgetBytes);
+            }
+            return views[0];
+        };
 
         enumerateReshadeUniforms(module);
 
@@ -608,9 +748,19 @@ namespace VKIntox
                                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                         textureMemory.back());
+            if (stencilImage == VK_NULL_HANDLE)
+            {
+                throw EffectOutOfMemory("out of device memory creating the effect stencil target",
+                                        renderScale, estimatedBytes, budgetBytes);
+            }
 
             stencilImageView = createSingleImageView(
                 logicalDevice, stencilFormat, stencilImage, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+            if (stencilImageView == VK_NULL_HANDLE)
+            {
+                throw EffectOutOfMemory("out of device memory creating the effect stencil view",
+                                        renderScale, estimatedBytes, budgetBytes);
+            }
         }
 
         std::vector<std::vector<VkImageView>> imageViewVector;
@@ -671,24 +821,18 @@ namespace VKIntox
                                                            textureMemory.back(),
                                                            module.textures[i].levels);
 
+                if (images.empty())
+                    throw EffectOutOfMemory("out of device memory creating effect textures",
+                                            renderScale, estimatedBytes, budgetBytes);
+
                 textureImages[module.textures[i].unique_name] = images;
                 std::vector<VkImageView> imageViewsUNORM =
                     std::vector<VkImageView>(inputImages.size(),
-                                             createImageViews(logicalDevice,
-                                                              convertToUNORM(convertReshadeFormat(module.textures[i].format)),
-                                                              images,
-                                                              textureViewType,
-                                                              VK_IMAGE_ASPECT_COLOR_BIT,
-                                                              module.textures[i].levels)[0]);
+                                             firstImageView(convertToUNORM(convertReshadeFormat(module.textures[i].format)), images, textureViewType, module.textures[i].levels));
 
                 std::vector<VkImageView> imageViewsSRGB =
                     std::vector<VkImageView>(inputImages.size(),
-                                             createImageViews(logicalDevice,
-                                                              convertToSRGB(convertReshadeFormat(module.textures[i].format)),
-                                                              images,
-                                                              textureViewType,
-                                                              VK_IMAGE_ASPECT_COLOR_BIT,
-                                                              module.textures[i].levels)[0]);
+                                             firstImageView(convertToSRGB(convertReshadeFormat(module.textures[i].format)), images, textureViewType, module.textures[i].levels));
 
                 textureImageViewsUNORM[module.textures[i].unique_name] = imageViewsUNORM;
                 textureImageViewsSRGB[module.textures[i].unique_name]  = imageViewsSRGB;
@@ -698,21 +842,11 @@ namespace VKIntox
 
                     renderImageViewsUNORM[module.textures[i].unique_name] = std::vector<VkImageView>(
                         inputImages.size(),
-                        createImageViews(logicalDevice,
-                                         convertToUNORM(convertReshadeFormat(module.textures[i].format)),
-                                         images,
-                                         textureViewType,
-                                         VK_IMAGE_ASPECT_COLOR_BIT,
-                                         module.textures[i].levels)[0]);
+                        firstImageView(convertToUNORM(convertReshadeFormat(module.textures[i].format)), images, textureViewType, module.textures[i].levels));
 
                     renderImageViewsSRGB[module.textures[i].unique_name] = std::vector<VkImageView>(
                         inputImages.size(),
-                        createImageViews(logicalDevice,
-                                         convertToSRGB(convertReshadeFormat(module.textures[i].format)),
-                                         images,
-                                         textureViewType,
-                                         VK_IMAGE_ASPECT_COLOR_BIT,
-                                         module.textures[i].levels)[0]);
+                        firstImageView(convertToSRGB(convertReshadeFormat(module.textures[i].format)), images, textureViewType, module.textures[i].levels));
                 }
                 else
                 {
@@ -739,25 +873,21 @@ namespace VKIntox
                                  textureMemory.back(),
                                  module.textures[i].levels);
 
+                if (images.empty())
+                    throw EffectOutOfMemory("out of device memory creating effect textures",
+                                            renderScale, estimatedBytes, budgetBytes);
+
                 textureImages[module.textures[i].unique_name] = images;
 
-                std::vector<VkImageView> imageViews = createImageViews(logicalDevice,
-                                                                       convertToUNORM(convertReshadeFormat(module.textures[i].format)),
-                                                                       images,
-                                                                       textureViewType,
-                                                                       VK_IMAGE_ASPECT_COLOR_BIT,
-                                                                       module.textures[i].levels);
+                std::vector<VkImageView> imageViewsUNORM = std::vector<VkImageView>(
+                    inputImages.size(),
+                    firstImageView(convertToUNORM(convertReshadeFormat(module.textures[i].format)),
+                                   images, textureViewType, module.textures[i].levels));
 
-                std::vector<VkImageView> imageViewsUNORM = std::vector<VkImageView>(inputImages.size(), imageViews[0]);
-
-                imageViews = createImageViews(logicalDevice,
-                                              convertToSRGB(convertReshadeFormat(module.textures[i].format)),
-                                              images,
-                                              textureViewType,
-                                              VK_IMAGE_ASPECT_COLOR_BIT,
-                                              module.textures[i].levels);
-
-                std::vector<VkImageView> imageViewsSRGB = std::vector<VkImageView>(inputImages.size(), imageViews[0]);
+                std::vector<VkImageView> imageViewsSRGB = std::vector<VkImageView>(
+                    inputImages.size(),
+                    firstImageView(convertToSRGB(convertReshadeFormat(module.textures[i].format)),
+                                   images, textureViewType, module.textures[i].levels));
 
                 textureImageViewsUNORM[module.textures[i].unique_name] = imageViewsUNORM;
                 textureImageViewsSRGB[module.textures[i].unique_name]  = imageViewsSRGB;
@@ -1000,10 +1130,20 @@ namespace VKIntox
                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                             textureMemory.back());
+            if (backBufferImages.empty())
+            {
+                throw EffectOutOfMemory("out of device memory creating the effect back buffer",
+                                        renderScale, estimatedBytes, budgetBytes);
+            }
             changeImageLayout(logicalDevice, backBufferImages, 1);
 
             backBufferImageViewsSRGB  = createImageViews(logicalDevice, inputOutputFormatSRGB, backBufferImages);
             backBufferImageViewsUNORM = createImageViews(logicalDevice, inputOutputFormatUNORM, backBufferImages);
+            if (backBufferImageViewsSRGB.empty() || backBufferImageViewsUNORM.empty())
+            {
+                throw EffectOutOfMemory("out of device memory creating the effect back-buffer views",
+                                        renderScale, estimatedBytes, budgetBytes);
+            }
 
             std::replace(imageViewVector.begin(), imageViewVector.end(), inputImageViewsSRGB, backBufferImageViewsSRGB);
             std::replace(imageViewVector.begin(), imageViewVector.end(), inputImageViewsUNORM, backBufferImageViewsUNORM);
@@ -1563,6 +1703,12 @@ namespace VKIntox
         // all means the shader was found, parsed, compiled, and turned into
         // render passes, which is the thing actually worth asserting.
         Logger::info("[effect-built] " + effectName + " passes=" + std::to_string(passRuntimes.size()));
+        }
+        catch (...)
+        {
+            releaseResources();
+            throw;
+        }
     }
 
     // Resolving the registry param per frame meant taking the registry mutex and
@@ -2543,7 +2689,7 @@ namespace VKIntox
         Logger::debug("created reshade shaderModule");
     }
 
-    VkFormat ReshadeEffect::convertReshadeFormat(reshadefx::texture_format texFormat)
+    VkFormat ReshadeEffect::convertReshadeFormat(reshadefx::texture_format texFormat) const
     {
         switch (texFormat)
         {

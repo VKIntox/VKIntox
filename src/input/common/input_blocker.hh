@@ -24,6 +24,9 @@ namespace VKIntox
     // Global gate: is the overlay on screen at all. Cheap to check.
     void setInputBlocked(bool blocked);
 
+    // release grabs and keep input blocking off after a panic
+    void disableInputBlocking();
+
     // The interactive shell is up (toasts alone do not count). While this is
     // on, the keyboard belongs to the overlay: game keybinds must not fire
     // behind it. A bare pointer crossing without the shell leaves the keyboard

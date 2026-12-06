@@ -13,6 +13,8 @@ namespace VKIntox
 {
     static std::atomic<bool> blockingEnabled{false};
     static std::atomic<bool> blocked{false};
+    // a panic keeps the layer pass-through until restart
+    static std::atomic<bool> disabledByPanic{false};
 
     // the interactive shell is up (toasts alone do not count): the blocker may
     // take the keyboard away from the game at all
@@ -149,6 +151,21 @@ namespace VKIntox
         applyBlocking();
     }
 
+    void disableInputBlocking()
+    {
+        disabledByPanic.store(true, std::memory_order_release);
+        blockingEnabled.store(false, std::memory_order_release);
+        blocked.store(false, std::memory_order_release);
+        interactive.store(false, std::memory_order_release);
+        wantsKeyboard.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(rectMutex);
+            inputRects.clear();
+        }
+        updateX11Shields();
+        applyBlocking();
+    }
+
     void setInputInteractive(bool value)
     {
         interactive.store(value, std::memory_order_release);
@@ -242,6 +259,8 @@ namespace VKIntox
 
     void initInputBlocker(bool enabled)
     {
+        if (disabledByPanic.load(std::memory_order_acquire))
+            enabled = false;
         blockingEnabled = enabled;
         updateX11Shields();
 

@@ -875,6 +875,11 @@ namespace VKIntox
     void panicLayer(LogicalDevice* logicalDevice, const std::string& reason)
     {
         Logger::err("VKIntox panic: " + reason);
+
+        // soft-disabling must not leave the game without input
+        disableInputBlocking();
+        setWaylandInputSurfaceRects(nullptr, 0);
+
         if (logicalDevice)
         {
             // A panic means we are about to stop touching Vulkan, so anything still
@@ -1462,6 +1467,30 @@ namespace VKIntox
         cachedEffects.initialized = true;
     }
 
+    // one warning per effect backoff, not one per reload
+    static std::mutex effectMemoryToastMutex;
+    static std::set<std::string> effectMemoryToastKeys;
+
+    static void pushEffectMemoryToast(LogicalDevice* logicalDevice, const std::string& key,
+                                      const std::string& message)
+    {
+        {
+            std::lock_guard<std::mutex> lock(effectMemoryToastMutex);
+            if (!effectMemoryToastKeys.insert(key).second)
+                return;
+        }
+        Logger::warn(message);
+        if (logicalDevice && logicalDevice->imguiOverlay)
+            logicalDevice->imguiOverlay->pushToast(LogLevel::Warn, message);
+    }
+
+    static std::string formatEffectScale(float value)
+    {
+        std::ostringstream out;
+        out << value;
+        return out.str();
+    }
+
     // Helper function to create effects for a swapchain
     // This centralizes the effect creation logic used by both initial swapchain setup and hot-reload
     void createEffectsForSwapchain(
@@ -1534,37 +1563,39 @@ namespace VKIntox
 
             const std::string& effectName = activeEffects[i];
 
-            // ReShade effect - wrap in try-catch + signal handler to handle compilation failures gracefully
-            // The embedded reshadefx compiler can trigger SIGFPE/SIGABRT in edge cases
+            // reshadefx can signal on bad input; scaled targets can exhaust
+            // vram. retry a signal once, back the scale off on oom.
             std::string effectPath = effectRegistry.getEffectFilePath(effectName);
             auto customDefs = effectRegistry.getPreprocessorDefs(effectName);
 
-            installCrashHandlers();
-            bool signalCrash = false;
-            if (sigsetjmp(signalJmpBuf, 1) != 0)
-            {
-                // Returned here from signal handler (SIGFPE/SIGABRT/SIGSEGV).
-                // The C++ stack was unwound by siglongjmp, so any RAII
-                // guards above us in the createEffectsForSwapchain frame
-                // (including the scoped_lock on globalLock) were NOT
-                // destroyed. We must NOT touch globalLock-protected state
-                // from here — just push a passthrough effect and continue.
-                signalJmpActive = 0;
-                signalCrash = true;
-                std::string sigName = (caughtSignal == SIGFPE) ? "SIGFPE"
-                                    : (caughtSignal == SIGABRT) ? "SIGABRT"
-                                    : (caughtSignal == SIGSEGV) ? "SIGSEGV" : "SIGNAL";
-                Logger::err("Caught " + sigName + " creating ReshadeEffect " + effectName);
-                effectRegistry.setEffectError(effectName, sigName + " during shader compilation");
-                logicalSwapchain->effects.push_back(std::make_shared<TransferEffect>(logicalDevice, logicalSwapchain->format, logicalSwapchain->imageExtent, firstImages, secondImages, config));
-                // Soft-disable: reshadefx native crash means we can't
-                // trust the compiler. Don't risk another one.
-                panicLayer(logicalDevice, std::string("reshadefx native crash (") + sigName
-                           + ") while compiling " + effectName);
-            }
+            bool effectCreated = false;
+            bool compilerSignalRetried = false;
+            bool memoryBackedOff = false;
+            float scaleOverride = 0.0f;
+            std::string effectFailure;
 
-            if (!signalCrash)
+            while (!effectCreated)
             {
+                installCrashHandlers();
+                if (sigsetjmp(signalJmpBuf, 1) != 0)
+                {
+                    signalJmpActive = 0;
+                    const std::string sigName = (caughtSignal == SIGFPE) ? "SIGFPE"
+                        : (caughtSignal == SIGABRT) ? "SIGABRT"
+                        : (caughtSignal == SIGSEGV) ? "SIGSEGV" : "SIGNAL";
+                    effectFailure = sigName + " during shader compilation";
+                    if (!compilerSignalRetried)
+                    {
+                        compilerSignalRetried = true;
+                        Logger::warn("Caught " + sigName + " creating ReshadeEffect " + effectName
+                                     + "; retrying once");
+                        continue;
+                    }
+                    Logger::err("Caught " + sigName + " creating ReshadeEffect " + effectName
+                                + " again; disabling this effect");
+                    break;
+                }
+
                 signalJmpActive = 1;
                 try
                 {
@@ -1573,7 +1604,7 @@ namespace VKIntox
                         logicalSwapchain->swapchainCreateInfo.imageColorSpace,
                         logicalSwapchain->imageExtent,
                         firstImages, secondImages, &effectRegistry, effectName, effectPath, customDefs,
-                        effectRegistry.effectUniformsBaked(effectName));
+                        effectRegistry.effectUniformsBaked(effectName), scaleOverride);
                     logicalSwapchain->effects.push_back(reshadeEffect);
                     if (reshadeEffect->getOutputWrites() == 0)
                     {
@@ -1581,14 +1612,49 @@ namespace VKIntox
                         logicalSwapchain->effects.push_back(std::make_shared<TransferEffect>(logicalDevice, logicalSwapchain->format, logicalSwapchain->imageExtent,
                                                firstImages, secondImages, config));
                     }
+                    effectCreated = true;
+                }
+                catch (const EffectOutOfMemory& e)
+                {
+                    signalJmpActive = 0;
+                    effectFailure = e.what();
+                    if (e.attemptedScale > 1.0f && !memoryBackedOff)
+                    {
+                        memoryBackedOff = true;
+                        scaleOverride = 1.0f;
+                        pushEffectMemoryToast(
+                            logicalDevice, effectName + ":scale",
+                            effectName + " requested render scale " + formatEffectScale(e.attemptedScale)
+                                + ", but there's not enough memory. Backing off to 1.");
+                        // drain the failed attempt before using less memory
+                        if (waitQueueIdleBounded(logicalDevice, "effect memory retry", 250))
+                            DeferredDestroyQueue::instance().flush(logicalDevice);
+                        continue;
+                    }
+
+                    pushEffectMemoryToast(logicalDevice, effectName + ":disabled",
+                                          "Not enough memory for " + effectName + ". Backing off.");
+                    if (waitQueueIdleBounded(logicalDevice, "effect memory disable", 250))
+                        DeferredDestroyQueue::instance().flush(logicalDevice);
+                    break;
                 }
                 catch (const std::exception& e)
                 {
+                    signalJmpActive = 0;
+                    effectFailure = e.what();
                     Logger::err("Failed to create ReshadeEffect " + effectName + ": " + e.what());
-                    effectRegistry.setEffectError(effectName, e.what());
-                    logicalSwapchain->effects.push_back(std::make_shared<TransferEffect>(logicalDevice, logicalSwapchain->format, logicalSwapchain->imageExtent, firstImages, secondImages, config));
+                    break;
                 }
                 signalJmpActive = 0;
+            }
+
+            if (!effectCreated)
+            {
+                if (!effectFailure.empty())
+                    effectRegistry.setEffectError(effectName, effectFailure);
+                logicalSwapchain->effects.push_back(std::make_shared<TransferEffect>(
+                    logicalDevice, logicalSwapchain->format, logicalSwapchain->imageExtent,
+                    firstImages, secondImages, config));
             }
         }
 
@@ -1620,9 +1686,8 @@ namespace VKIntox
         logicalSwapchain->effects.clear();
         logicalSwapchain->defaultTransfer.reset();
 
-        // Retired effect handles are now in the deferred queue. The drain happens
-        // once, after every swapchain of the device has been reloaded and the
-        // queue is idled — see reloadAllSwapchains.
+        // free the old generation before allocating the new one
+        DeferredDestroyQueue::instance().flush(logicalDevice);
 
         // Use provided active effects list directly - no fallback to config
         // Registry is the single source of truth (initialized at first swapchain creation)
