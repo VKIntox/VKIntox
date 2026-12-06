@@ -219,6 +219,7 @@ cd "$SCRIPT_DIR"
 # the host binary and weights are too large to rely on every checkout carrying
 # them; fetch the package when a source archive omits it
 fetch_mako_fg() {
+    [[ "$(uname -m)" == "x86_64" ]] || return 0
     local dir="$SCRIPT_DIR/src/framegen/mako-fg"
     [[ -x "$dir/mako-fg-host" && -s "$dir/model/weights.bin" ]] && return 0
     run_progress "fetching MAKO frame generation package" \
@@ -248,6 +249,12 @@ if [[ "$MODE" != "system" ]]; then
     need_cmd flatpak-builder
     need_cmd curl
     need_cmd unzip
+    FLATPAK_ARCH="$(flatpak --default-arch)"
+    if app_ref="$(flatpak info --show-ref "$APP_ID" 2>/dev/null)"; then
+        IFS=/ read -r _ _ app_arch _ <<<"$app_ref"
+        [[ "$app_arch" == "$FLATPAK_ARCH" ]] ||
+            die "$APP_ID uses $app_arch. Use scripts/setup --flatpak --app $APP_ID for the matching release bundle."
+    fi
     ok "tools ready"
 
     if flatpak remote-list --user 2>/dev/null | grep -q '^flathub'; then
@@ -286,17 +293,11 @@ fi
 if [[ "$MODE" != "system" ]]; then
     section "flatpak sdks"
 
-    run_progress "pulling gnome sdk" flatpak install -y --user flathub runtime/org.gnome.Sdk/x86_64/51
-    flatpak info --user runtime/org.gnome.Sdk/x86_64/51 >/dev/null 2>&1 || die "gnome sdk install failed"
+    run_progress "pulling freedesktop runtime" flatpak install -y --user flathub "runtime/org.freedesktop.Platform/$FLATPAK_ARCH/$LAYER_BRANCH"
 
-    run_progress "pulling freedesktop runtime" flatpak install -y --user flathub runtime/org.freedesktop.Platform/x86_64/26.08
-    flatpak info --user runtime/org.freedesktop.Platform/x86_64/26.08 >/dev/null 2>&1 || die "freedesktop runtime install failed"
+    run_progress "pulling freedesktop sdk" flatpak install -y --user flathub "runtime/org.freedesktop.Sdk/$FLATPAK_ARCH/$LAYER_BRANCH"
 
-    run_progress "pulling freedesktop sdk" flatpak install -y --user flathub runtime/org.freedesktop.Sdk/x86_64/26.08
-    flatpak info --user runtime/org.freedesktop.Sdk/x86_64/26.08 >/dev/null 2>&1 || die "freedesktop sdk install failed"
-
-    run_progress "pulling clang" flatpak install -y --user flathub runtime/org.freedesktop.Sdk.Extension.llvm22/x86_64/26.08
-    flatpak info --user runtime/org.freedesktop.Sdk.Extension.llvm22/x86_64/26.08 >/dev/null 2>&1 || die "llvm 22 sdk extension install failed"
+    run_progress "pulling clang" flatpak install -y --user flathub "runtime/org.freedesktop.Sdk.Extension.llvm22/$FLATPAK_ARCH/$LAYER_BRANCH"
 fi
 
 SOURCE_HASH=$(find src packaging/meson-config -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
@@ -306,7 +307,7 @@ SOURCE_HASH=$(printf '%s' "$SOURCE_HASH" | sha256sum | cut -d' ' -f1)
 if [[ "$MODE" != "system" ]]; then
     section "building layer"
     if [[ ! -f "$LAYER_MARKER" || "$(cat "$LAYER_MARKER")" != "$SOURCE_HASH" ]] || \
-       ! flatpak info --user "$LAYER_ID//$LAYER_BRANCH" >/dev/null 2>&1; then
+       ! flatpak info --user "runtime/$LAYER_ID/$FLATPAK_ARCH/$LAYER_BRANCH" >/dev/null 2>&1; then
         run_progress "building + installing layer" just flatpak-build
         mkdir -p "$(dirname "$LAYER_MARKER")"
         printf '%s\n' "$SOURCE_HASH" > "$LAYER_MARKER"

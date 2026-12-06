@@ -47,7 +47,19 @@ int main()
                "off-image area is empty");
     }
 
-    std::printf("\n3. stretch detection\n");
+    std::printf("\n3. coverage across draws\n");
+    {
+        const VkRect2D scene{{0, 0}, {1280, 720}};
+        const VkRect2D smallDraw{{20, 10}, {120, 45}};
+        expect(sameRect(depthUnionAreas(scene, smallDraw), scene),
+               "small final draw keeps the scene area");
+        expect(sameRect(depthUnionAreas({}, scene), scene),
+               "first draw initializes the area");
+        expect(sameRect(depthUnionAreas({{0, 0}, {640, 720}}, {{640, 0}, {640, 720}}), scene),
+               "two tiles cover the full scene");
+    }
+
+    std::printf("\n4. stretch detection\n");
     {
         DepthState depth{};
         depth.extent = {1920, 1080, 1};

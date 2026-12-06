@@ -76,6 +76,16 @@ uninstall:
 curl -fsSL https://vkintox.buwryy.net/setup | bash -s -- uninstall
 ```
 
+### Roséline with x86-64 Rosemary on Fedora ARM64
+
+With native Roséline and a Rosemary runner already set up to run via muvm/FEX, install the x86-64 Vulkan layer into your user account:
+
+```bash
+bash scripts/setup --roseline --latest --yes
+```
+
+The installer configures Roséline's runner environment with the layer's Vulkan manifest path. It also switches Roblox's graphics mode from Automatic to Manual (level 7), because Automatic keeps changing the render resolution and makes effects resize and blink. A manual level you already chose is kept, and uninstalling restores Automatic if the level is still the one setup picked. Launch Roblox once and close it before running setup, so its settings file exists. The Roséline Flatpak requires a native ARM64 Rosemary runner on ARM64.
+
 ### Or, build manually:
 
 ```bash

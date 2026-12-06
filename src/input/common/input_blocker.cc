@@ -1,4 +1,5 @@
 #include "input/common/input_blocker.hh"
+#include "input/sdl/sdl_event_gate.hh"
 #include "input/wayland/wayland_display.hh"
 #include "input/wayland/wayland_interpose.hh"
 #include "input/x11/x11_display.hh"
@@ -78,6 +79,25 @@ namespace VKIntox
             && interactive.load(std::memory_order_acquire);
     }
 
+    // set once the game's SDL queue is being filtered; blocking at the window
+    // system level is then not only redundant but disruptive
+    static std::atomic<bool> sdlGated{false};
+
+    // SDL games get the pointer-aware rule: input belongs to the overlay only
+    // while the pointer is over one of its hitboxes
+    static bool sdlInputOwnedByOverlay()
+    {
+        return blockingEnabled.load(std::memory_order_acquire)
+            && interactive.load(std::memory_order_acquire)
+            && pointerOverOverlay();
+    }
+
+    static void updateSdlGate()
+    {
+        if (blockingEnabled.load(std::memory_order_acquire) && blocked.load(std::memory_order_acquire))
+            sdlGated.store(sdlEventGateInstall(&sdlInputOwnedByOverlay), std::memory_order_release);
+    }
+
     // X11: clicks and motion over the overlay are blocked by input-only shield
     // windows that follow the published hitboxes (see setInputRects) — no grab
     // on hover, so Wine never sees grab focus events from a pointer crossing.
@@ -88,7 +108,8 @@ namespace VKIntox
         // A modal overlay owns the keyboard; text-field focus is only the
         // narrower Wayland signal. Keeping the grab off let game keybinds fire
         // behind the shell.
-        x11SetKeyboardGrabState(blockingEnabled.load(std::memory_order_acquire) && overlayOwnsKeyboard());
+        x11SetKeyboardGrabState(!sdlGated.load(std::memory_order_acquire)
+            && blockingEnabled.load(std::memory_order_acquire) && overlayOwnsKeyboard());
     }
 
     // Wayland withholds on the game's own event stream, which costs it nothing
@@ -97,7 +118,8 @@ namespace VKIntox
     static void applyWaylandBlocking()
     {
         const bool enabled = blockingEnabled.load(std::memory_order_acquire);
-        const bool withhold = enabled && (pointerOverOverlay() || overlayOwnsKeyboard());
+        const bool withhold = !sdlGated.load(std::memory_order_acquire)
+            && enabled && (pointerOverOverlay() || overlayOwnsKeyboard());
 
         if (withhold != keyboardWithheld)
         {
@@ -109,6 +131,8 @@ namespace VKIntox
 
     static void applyBlocking()
     {
+        updateSdlGate();
+
         if (isX11())
         {
             applyX11Blocking();
@@ -123,7 +147,9 @@ namespace VKIntox
     {
         if (!isX11())
             return;
-        const bool active = blockingEnabled.load(std::memory_order_acquire) && blocked.load(std::memory_order_acquire);
+        updateSdlGate();
+        const bool active = !sdlGated.load(std::memory_order_acquire)
+            && blockingEnabled.load(std::memory_order_acquire) && blocked.load(std::memory_order_acquire);
         x11SetOverlayFocus(active);
 
         std::vector<InputRect> rects;

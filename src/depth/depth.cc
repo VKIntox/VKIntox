@@ -561,74 +561,54 @@ namespace VKIntox
                                            depthClampArea(depthViewportArea(draw->viewport), depth.extent));
         }
 
-        if (area.extent.width == 0 || area.extent.height == 0)
-            area = depthClampArea(scope.renderArea, depth.extent);
-        if (area.extent.width == 0 || area.extent.height == 0)
-            area = {{0, 0}, {depth.extent.width, depth.extent.height}};
         return area;
     }
 
-    void updateTrackedDepthArea(LogicalDevice* logicalDevice, VkCommandBuffer commandBuffer)
+    static void trackDepthDrawArea(LogicalDevice* logicalDevice, VkCommandBuffer commandBuffer,
+                                   LogicalDevice::DepthScopeTrackingState& scope)
     {
-        if (!logicalDevice)
+        if (!hasDepthState(scope.depthState))
             return;
 
-        auto scopeIt = logicalDevice->commandBufferDepthStates.find(commandBuffer);
-        if (scopeIt == logicalDevice->commandBufferDepthStates.end() || !scopeIt->second.inRenderScope)
-            return;
+        const auto it = logicalDevice->commandBufferDrawStates.find(commandBuffer);
+        const auto* draw = it == logicalDevice->commandBufferDrawStates.end() ? nullptr : &it->second;
+        const VkRect2D area = computeTrackedDepthArea(scope, draw, scope.depthState);
+        // Several draws can use different scissors within the same scene
+        // pass. A small final draw must not redefine the whole depth image.
+        scope.depthState.activeArea = depthUnionAreas(scope.depthState.activeArea, area);
+        scope.depthState.activeAreaValid = scope.depthState.activeArea.extent.width != 0;
+    }
 
-        auto& scopeState = scopeIt->second;
-        if (!hasDepthState(scopeState.depthState))
-            return;
+    static void updateDepthArea(DepthState& target, const DepthState& source)
+    {
+        target.activeArea = source.activeArea;
+        target.activeAreaValid = source.activeAreaValid;
+    }
 
-        auto drawIt = logicalDevice->commandBufferDrawStates.find(commandBuffer);
-        const LogicalDevice::CommandBufferDrawState* draw =
-            drawIt != logicalDevice->commandBufferDrawStates.end() ? &drawIt->second : nullptr;
+    static void publishTrackedDepthArea(LogicalDevice* logicalDevice, const DepthState& depth)
+    {
+        const bool active = logicalDevice->activeDepthState.image == depth.image
+            && logicalDevice->activeDepthState.imageView == depth.imageView;
+        if (active)
+            updateDepthArea(logicalDevice->activeDepthState, depth);
 
-        const VkRect2D area = computeTrackedDepthArea(scopeState, draw, scopeState.depthState);
-        const bool changed = !scopeState.depthState.activeAreaValid
-            || scopeState.depthState.activeArea.offset.x != area.offset.x
-            || scopeState.depthState.activeArea.offset.y != area.offset.y
-            || scopeState.depthState.activeArea.extent.width != area.extent.width
-            || scopeState.depthState.activeArea.extent.height != area.extent.height;
-
-        scopeState.depthState.activeArea = area;
-        scopeState.depthState.activeAreaValid = true;
-
-        if (changed)
+        const bool pinned = logicalDevice->pinnedDepthImageView == depth.imageView;
+        if (pinned)
         {
-            VKINTOX_LOG_DEBUG([&](std::string& s) {
-                s = "depth active area: " + std::to_string(area.extent.width) + "x"
-                    + std::to_string(area.extent.height) + " at "
-                    + std::to_string(area.offset.x) + "," + std::to_string(area.offset.y)
-                    + " of " + std::to_string(scopeState.depthState.extent.width) + "x"
-                    + std::to_string(scopeState.depthState.extent.height);
-            });
+            auto it = logicalDevice->depthViewStates.find(depth.imageView);
+            if (it != logicalDevice->depthViewStates.end())
+                updateDepthArea(it->second, depth);
         }
 
-        if (logicalDevice->activeDepthState.image == scopeState.depthState.image
-            && logicalDevice->activeDepthState.imageView == scopeState.depthState.imageView)
-        {
-            logicalDevice->activeDepthState.activeArea = area;
-            logicalDevice->activeDepthState.activeAreaValid = true;
-        }
-
-        if (logicalDevice->bestDepthCandidate.valid
-            && logicalDevice->bestDepthCandidate.depthState.image == scopeState.depthState.image
-            && logicalDevice->bestDepthCandidate.depthState.imageView == scopeState.depthState.imageView)
-        {
-            logicalDevice->bestDepthCandidate.depthState.activeArea = area;
-            logicalDevice->bestDepthCandidate.depthState.activeAreaValid = true;
-        }
-
-        if (!changed || !depthAreaNeedsStretch(scopeState.depthState))
+        if ((!pinned && (!active || logicalDevice->pinnedDepthImageView != VK_NULL_HANDLE))
+            || !depthAreaNeedsStretch(depth))
             return;
 
-        for (auto& [handle, swapchain] : swapchainMap)
+        for (auto& [_, swapchain] : swapchainMap)
         {
-            if (!swapchain || swapchain->logicalDevice != logicalDevice)
-                continue;
-            if (!swapchain->depthResolveUsesShader && !swapchain->depthResolveMsaaTransform)
+            if (swapchain && swapchain->logicalDevice == logicalDevice
+                && swapchain->depthResolveSourceView == depth.imageView
+                && !swapchain->depthResolveUsesShader && !swapchain->depthResolveMsaaTransform)
                 swapchain->depthReallocPending = true;
         }
     }
@@ -648,7 +628,8 @@ namespace VKIntox
         scopeState.drawCount = 0;
         scopeState.depthFinalLayout = depthFinalLayout;
         scopeState.renderArea = renderArea;
-        updateTrackedDepthArea(logicalDevice, commandBuffer);
+        scopeState.depthState.activeArea = {};
+        scopeState.depthState.activeAreaValid = false;
     }
 
     void countTrackedDepthDraw(LogicalDevice* logicalDevice, VkCommandBuffer commandBuffer, uint32_t drawCount,
@@ -668,7 +649,8 @@ namespace VKIntox
         if (scopeIt == logicalDevice->commandBufferDepthStates.end() || !scopeIt->second.inRenderScope)
             return;
 
-        updateTrackedDepthArea(logicalDevice, commandBuffer);
+        if (drawCount > 0)
+            trackDepthDrawArea(logicalDevice, commandBuffer, scopeIt->second);
         scopeIt->second.drawCount += drawCount;
     }
 
@@ -766,6 +748,16 @@ namespace VKIntox
 
         if (!scopeState.inRenderScope || !hasDepthState(scopeState.depthState))
             return false;
+
+        if (scopeState.drawCount > 0)
+        {
+            if (!scopeState.depthState.activeAreaValid)
+            {
+                scopeState.depthState.activeArea = computeTrackedDepthArea(scopeState, nullptr, scopeState.depthState);
+                scopeState.depthState.activeAreaValid = true;
+            }
+            publishTrackedDepthArea(logicalDevice, scopeState.depthState);
+        }
 
         if (pPromotedDepthState != nullptr)
             *pPromotedDepthState = scopeState.depthState;

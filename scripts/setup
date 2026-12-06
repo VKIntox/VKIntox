@@ -11,6 +11,10 @@ FALLBACK_RELEASES_URL="${VKINTOX_FALLBACK_RELEASES_URL:-https://api.github.com/r
 EFFECT_PACKAGES_URL="${VKINTOX_EFFECT_PACKAGES_URL:-https://git.buwryy.net/$REPO/raw/branch/main/assets/EffectPackages.ini}"
 MARKER_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/VKIntox"
 MARKER=""
+ROSEMARY_LAYER_DIR="$MARKER_DIR/rosemary-x86_64"
+ROSEMARY_LAYER_MANIFEST="$ROSEMARY_LAYER_DIR/implicit_layer.d/VKIntox.json"
+ROSELINE_SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/roseline/settings.toml"
+LAYER_BRANCH="26.08"
 
 METHOD=""
 WANT_VERSION=""
@@ -151,6 +155,7 @@ usage:
 options:
   uninstall             remove the layer, keeping the config
   --system, --flatpak   skip the install-method prompt
+  --roseline           install for x86-64 Rosemary under muvm/FEX on Fedora ARM64
   --app <id>            flatpak app id to enable the layer for
   --version <tag>       pick an exact release (e.g. v0.2.0)
   --latest              skip the version prompt and take the recommended release
@@ -166,6 +171,7 @@ while (($#)); do
     case "$1" in
         --system) METHOD=system; shift ;;
         --flatpak) METHOD=flatpak; shift ;;
+        --roseline) METHOD=roseline; shift ;;
         --app)
             (($# >= 2)) || die "--app needs a value"
             APP_ID="$2"
@@ -188,7 +194,7 @@ while (($#)); do
     esac
 done
 [[ -z "$WANT_VERSION" || "$LATEST" -eq 0 ]] || die "--version and --latest cannot be combined"
-[[ "$METHOD" != "system" || -z "$APP_ID" ]] || die "--app is only valid with --flatpak"
+[[ -z "$METHOD" || "$METHOD" == "flatpak" || -z "$APP_ID" ]] || die "--app is only valid with --flatpak"
 
 select_menu() {
     local prompt="$1"
@@ -301,6 +307,7 @@ detect_system() {
             fi
             ;;
     esac
+    PACKAGE_ARCH="$HOST_ARCH"
     case "$SYSTEM_KIND" in
         rpm) ASSET_GLOB="*.$HOST_ARCH.rpm" ;;
         deb)
@@ -442,12 +449,12 @@ load_releases() {
             $ASSET_GLOB) ;;
             *) continue ;;
         esac
-        if [[ "$METHOD" == "system" && "$SYSTEM_KIND" == "rpm" ]]; then
+        if [[ "$SYSTEM_KIND" == "rpm" ]]; then
             if [[ "$RPM_FLAVOR" == "fedora" ]]; then
                 # match this Fedora release; non-Fedora rhel-likes take any fc build
                 local fedora
                 fedora=$(rpm -E '%{?fedora}' 2>/dev/null || true)
-                [[ "$name" == *".fc${fedora:-*}.$HOST_ARCH.rpm" ]] || [[ -z "$fedora" && "$name" == *".fc"*".$HOST_ARCH.rpm" ]] || continue
+                [[ "$name" == *".fc${fedora:-*}.$PACKAGE_ARCH.rpm" ]] || [[ -z "$fedora" && "$name" == *".fc"*".$PACKAGE_ARCH.rpm" ]] || continue
             else
                 [[ "$name" != *".fc"* ]] || continue
             fi
@@ -480,7 +487,9 @@ load_releases() {
         | @tsv
     ' "$TMP_DIR/releases.json")
     if ((${#REL_TAG[@]} == 0)); then
-        if [[ "$METHOD" == "system" ]]; then
+        if [[ "$METHOD" == "roseline" ]]; then
+            die "no Fedora $PACKAGE_ARCH packages were found for Rosemary"
+        elif [[ "$METHOD" == "system" ]]; then
             die "no native packages for $SYSTEM_KIND were found in the releases; try --flatpak"
         fi
         die "no Flatpak packages were found in the releases"
@@ -640,7 +649,7 @@ marker_matches() {
 
 flatpak_layer_installed() {
     command -v flatpak >/dev/null 2>&1 || return 1
-    flatpak list --user --runtime --columns=application 2>/dev/null | grep -qx "$LAYER_ID"
+    flatpak info --user "runtime/$LAYER_ID/$FLATPAK_ARCH/$LAYER_BRANCH" >/dev/null 2>&1
 }
 
 # FX-Over-UI is only proven on the Roblox stacks. Seed the per-app config from
@@ -757,16 +766,21 @@ configure_roseline_env() {
         say "launch Roseline once, then rerun setup to enable VKIntox"
         return 0
     fi
+    edit_roseline_env "$settings" enable || warn "couldn't update Roseline's settings.toml"
+    set_roblox_graphics "$HOME/.var/app/$APP_ID/data/roseline" manual
+}
 
+edit_roseline_env() {
+    local settings="$1" action="$2"
     need_cmd python3
-    if python3 - "$settings" <<'PY'
+    if python3 - "$settings" "$action" "${3:-}" <<'PY'
 import os
 import shutil
 import sys
 import tempfile
 import tomllib
 
-path = sys.argv[1]
+path, action, manifest_dir = sys.argv[1:]
 with open(path, "r", encoding="utf-8") as handle:
     text = handle.read()
 
@@ -777,18 +791,37 @@ except Exception as exc:
     raise SystemExit(1)
 
 environment = data.get("environment", {})
-if not isinstance(environment, dict):
+if not isinstance(environment, dict) or environment.keys() - {"guest", "runner"}:
     print("environment is not a table", file=sys.stderr)
     raise SystemExit(1)
 
 guest = environment.get("guest", [])
-runner = environment.get("runner", [])
-if not isinstance(guest, list) or not isinstance(runner, list):
+original_runner = environment.get("runner", [])
+runner = original_runner
+if (not isinstance(guest, list) or not isinstance(runner, list)
+        or any(not isinstance(entry, str) for entry in guest + runner)):
     print("environment guest/runner is not an array", file=sys.stderr)
     raise SystemExit(1)
 
-runner = [entry for entry in runner if not (isinstance(entry, str) and entry.startswith("ENABLE_VKINTOX="))]
-runner.append("ENABLE_VKINTOX=1")
+if manifest_dir:
+    key = "VK_ADD_IMPLICIT_LAYER_PATH="
+    paths = []
+    for entry in runner:
+        if entry.startswith(key):
+            paths = entry[len(key):].split(":")
+    paths = [item for item in paths if item and item != manifest_dir]
+    if action == "enable":
+        paths.insert(0, manifest_dir)
+    runner = [entry for entry in runner if entry != key[:-1] and not entry.startswith(key)]
+    if paths:
+        runner.append(key + ":".join(paths))
+
+if action == "enable":
+    runner = [entry for entry in runner if entry != "ENABLE_VKINTOX" and not entry.startswith("ENABLE_VKINTOX=")]
+    runner.append("ENABLE_VKINTOX=1")
+
+if runner == original_runner:
+    raise SystemExit(0)
 
 def toml_string(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
@@ -841,10 +874,163 @@ except Exception:
     raise
 PY
     then
-        ok "configured ENABLE_VKINTOX in Roseline's Rosemary environment"
+        ok "updated Roseline's Rosemary environment"
     else
-        warn "couldn't update Roseline's settings.toml"
+        return 1
     fi
+}
+
+# Roblox's Automatic graphics mode keeps changing its render resolution and
+# anti-aliasing during play, so effects visibly resize and blink. Under Roseline
+# switch it to Manual. A level the player picked themselves is left alone.
+ROBLOX_MANUAL_LEVEL=7
+
+roblox_running() {
+    pgrep -f 'ROSEMARY_PREFIX=|RobloxPlayer\.app|libexec/rosemary' >/dev/null 2>&1
+}
+
+# set_roblox_graphics <roseline data dir> manual|restore
+set_roblox_graphics() {
+    local data="$1" action="$2" file found=0
+    for file in "$data"/bottle/prefix/root/Users/*/Library/Roblox/GlobalBasicSettings_*.xml; do
+        [[ -f "$file" ]] || continue
+        found=1
+        if [[ "$action" == "restore" && ! -f "$file.bak-vkintox" ]]; then
+            continue
+        fi
+        # Roblox rewrites this file on exit, which would undo the change
+        if roblox_running; then
+            warn "Roblox is running; its graphics mode was not changed"
+            say "close Roblox, then rerun setup"
+            return 0
+        fi
+        need_cmd python3
+        python3 - "$file" "$action" "$ROBLOX_MANUAL_LEVEL" <<'PY' || warn "couldn't update Roblox's graphics mode"
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+path, action, level = sys.argv[1:]
+names = (("token", "SavedQualityLevel"), ("int", "GraphicsQualityLevel"))
+with open(path, "rb") as handle:
+    text = handle.read()
+
+
+def pattern(tag, name):
+    return re.compile(rb'(<%s name="%s">)(\d+)(</%s>)' % (tag.encode(), name.encode(), tag.encode()))
+
+
+found = [pattern(*entry).search(text) for entry in names]
+if not all(found):
+    sys.exit("Roblox's graphics settings are not in the expected format")
+saved = found[0].group(2)
+
+if action == "manual":
+    if saved != b"0":
+        sys.exit(0)
+    value = level.encode()
+    shutil.copy2(path, path + ".bak-vkintox")
+    message = f"switched Roblox graphics from Automatic to Manual (level {level})"
+else:
+    if saved != level.encode():
+        os.unlink(path + ".bak-vkintox")
+        sys.exit(0)
+    value = b"0"
+    message = "restored Roblox graphics to Automatic"
+
+for entry in names:
+    text = pattern(*entry).sub(lambda match: match.group(1) + value + match.group(3), text, count=1)
+descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path))
+with os.fdopen(descriptor, "wb") as output:
+    output.write(text)
+shutil.copymode(path, temporary)
+os.replace(temporary, path)
+if action == "restore":
+    os.unlink(path + ".bak-vkintox")
+print("  " + message)
+PY
+    done
+    if ((found == 0)) && [[ "$action" == "manual" && -d "$data" ]]; then
+        say "Roblox has no graphics settings yet: launch it once, close it, then rerun setup"
+    fi
+}
+
+roseline_data_dirs() {
+    printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/roseline" \
+        "$HOME/.var/app/net.buwryy.Roseline/data/roseline"
+}
+
+detect_rosemary_guest() {
+    [[ "$(uname -m)" =~ ^(aarch64|arm64)$ ]] || die "--roseline targets the x86-64 runner on ARM64"
+    detect_system
+    [[ "$RPM_FLAVOR" == "fedora" ]] || die "--roseline currently supports the Fedora ARM64 muvm/FEX setup"
+    need_cmd rpm
+    need_cmd rpm2cpio
+    need_cmd cpio
+    need_cmd python3
+    need_cmd muvm
+    [[ -f "$ROSELINE_SETTINGS" ]] || die "initialize native Roseline and install a Rosemary runner first"
+
+    local runners="${XDG_DATA_HOME:-$HOME/.local/share}/roseline/runners"
+    python3 - "$ROSELINE_SETTINGS" "$runners" <<'PY' || die "couldn't select the x86-64 Rosemary runner"
+import pathlib
+import sys
+import tomllib
+
+settings_file, runners = map(pathlib.Path, sys.argv[1:])
+with settings_file.open("rb") as config:
+    settings = tomllib.load(config)
+if not settings.get("compatibility", {}).get("muvm", True):
+    sys.exit("Enable ARM64 compatibility in Roseline first.")
+
+def version_key(path):
+    tag = path.name.removeprefix("rosemary-").removesuffix("-official").lstrip("v")
+    return tuple(int(part) if part.isascii() and part.isdecimal() else 0 for part in tag.split("."))
+
+pinned = settings.get("runner")
+runner = runners / pinned if isinstance(pinned, str) and pathlib.Path(pinned).name == pinned else None
+if runner is None or not (runner / "bin/rosemary").is_file():
+    runner = max((path for path in runners.glob("rosemary-*-official")
+                  if (path / "bin/rosemary").is_file()), key=version_key, default=None)
+if runner is None:
+    sys.exit("Install a Rosemary runner in Roseline first.")
+
+with (runner / "Rosemary/bin/rosemary").open("rb") as binary:
+    header = binary.read(20)
+if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+    sys.exit("The selected runner is not x86-64. Use the native installer for an ARM64 runner.")
+PY
+
+    PACKAGE_ARCH=x86_64
+    ASSET_GLOB='*.fc*.x86_64.rpm'
+}
+
+install_rosemary_guest() {
+    local staging="$TMP_DIR/rosemary" lib manifest file
+    [[ "$(rpm -qp --queryformat '%{ARCH}' "$ASSET_PATH")" == "x86_64" ]] ||
+        die "Rosemary needs an x86-64 RPM"
+    mkdir -p "$staging"
+    # Extract the guest payload without touching the host RPM database.
+    rpm2cpio "$ASSET_PATH" | (cd "$staging" &&
+        cpio -idm --quiet --no-absolute-filenames './usr/lib64/*' \
+            './usr/share/vulkan/implicit_layer.d/VKIntox.json') || die "couldn't extract the Rosemary layer"
+    lib="$staging/usr/lib64"
+    manifest="$staging/usr/share/vulkan/implicit_layer.d/VKIntox.json"
+    [[ -s "$lib/libvkintox.so" && -s "$manifest" ]] || die "missing layer files in $SELECTED_ASSET"
+
+    mkdir -p "$ROSEMARY_LAYER_DIR/implicit_layer.d"
+    jq -e '.layer.library_path = "../libvkintox.so"' "$manifest" >"$staging/VKIntox.json"
+    for file in "$lib"/libvkintox*.so; do
+        install -m 755 "$file" "$ROSEMARY_LAYER_DIR/${file##*/}.new"
+        mv -f -- "$ROSEMARY_LAYER_DIR/${file##*/}.new" "$ROSEMARY_LAYER_DIR/${file##*/}"
+    done
+    if [[ -d "$lib/mako-fg" ]]; then
+        cp -a -- "$lib/mako-fg" "$ROSEMARY_LAYER_DIR/"
+    fi
+    install -m 644 "$staging/VKIntox.json" "$ROSEMARY_LAYER_MANIFEST.new"
+    mv -f -- "$ROSEMARY_LAYER_MANIFEST.new" "$ROSEMARY_LAYER_MANIFEST"
 }
 
 installed_pkg_version() {
@@ -859,8 +1045,8 @@ uninstall_flatpak() {
     need_cmd flatpak
     section "removing layer"
     local installed
-    installed=$(flatpak list --user --runtime --columns=application,branch 2>/dev/null |
-        awk -v id="$LAYER_ID" '$1==id{print id "//" $2}')
+    installed=$(flatpak list --user --runtime --columns=ref 2>/dev/null |
+        awk -F/ -v id="$LAYER_ID" '$1==id{print "runtime/" $0}')
     if [[ -n "$installed" ]]; then
         while read -r ref; do
             [[ -n "$ref" ]] || continue
@@ -934,6 +1120,8 @@ run_uninstall() {
     section "confirm"
     if [[ "$METHOD" == "flatpak" ]]; then
         printf "  remove: the flatpak layer\n"
+    elif [[ "$METHOD" == "roseline" ]]; then
+        printf "  remove: the x86-64 layer installed for Rosemary\n"
     else
         printf "  remove: the system-wide package\n"
     fi
@@ -941,11 +1129,26 @@ run_uninstall() {
     confirm
     ok "confirmed"
 
+    if ((DRY_RUN)); then
+        finish "dry run complete"
+        return 0
+    fi
     if [[ "$METHOD" == "flatpak" ]]; then
         uninstall_flatpak
+    elif [[ "$METHOD" == "roseline" ]]; then
+        if [[ -f "$ROSELINE_SETTINGS" ]]; then
+            edit_roseline_env "$ROSELINE_SETTINGS" disable "${ROSEMARY_LAYER_MANIFEST%/*}" ||
+                die "couldn't configure Roseline's Rosemary environment"
+        fi
+        rm -rf -- "$ROSEMARY_LAYER_DIR"
+        rm -f -- "$MARKER"
     else
         uninstall_system
     fi
+    local data
+    while read -r data; do
+        set_roblox_graphics "$data" restore
+    done < <(roseline_data_dirs)
 
     finish "uninstalled"
     say "config and shader presets were kept"
@@ -1158,26 +1361,33 @@ section "vkintox setup"
 say "vulkan post-processing layer with an in-game overlay"
 
 if [[ -z "$METHOD" ]]; then
-    select_menu "would you like to install vkintox system-wide, or via flatpak?" "system-wide" "flatpak"
-    if ((SELECTED == 0)); then
-        METHOD=system
-    else
-        METHOD=flatpak
+    methods=(system flatpak)
+    method_labels=("system-wide" "flatpak")
+    if [[ "$(uname -m)" =~ ^(aarch64|arm64)$ && -f "$ROSELINE_SETTINGS" ]] &&
+        command -v muvm >/dev/null; then
+        methods+=(roseline)
+        method_labels+=("Roseline (x86-64 Rosemary via muvm/FEX)")
     fi
+    select_menu "where should vkintox be installed?" "${method_labels[@]}"
+    METHOD="${methods[$SELECTED]}"
 fi
 
 if [[ "$METHOD" == "system" ]]; then
     detect_system
+elif [[ "$METHOD" == "roseline" ]]; then
+    detect_rosemary_guest
 else
-    # flatpak arches share uname's naming; pick the bundle that matches the
-    # installed apps' arch instead of the generic glob
-    case "$(uname -m)" in
-        x86_64)  ASSET_GLOB='*-x86_64.flatpak' ;;
-        aarch64 | arm64) ASSET_GLOB='*-aarch64.flatpak' ;;
-        armv7l|armv8l) ASSET_GLOB='*-arm.flatpak' ;;
-        *) die "no vkintox flatpak is published for $(uname -m)" ;;
-    esac
     select_flatpak_app
+    app_ref="$(flatpak info --show-ref "$APP_ID")" || die "couldn't read the installed ref for $APP_ID"
+    IFS=/ read -r ref_kind ref_id FLATPAK_ARCH ref_branch <<<"$app_ref"
+    [[ "$ref_kind" == "app" && "$ref_id" == "$APP_ID" ]] || die "invalid Flatpak ref for $APP_ID"
+    case "$FLATPAK_ARCH" in
+        x86_64 | aarch64 | arm) ASSET_GLOB="*-$FLATPAK_ARCH.flatpak" ;;
+        *) die "no vkintox flatpak is published for $FLATPAK_ARCH" ;;
+    esac
+    if [[ "$APP_ID" == "net.buwryy.Roseline" && "$FLATPAK_ARCH" == "aarch64" ]]; then
+        say "Roseline Flatpak needs a native ARM64 Rosemary runner. For x86-64 Rosemary use native Roseline and --roseline."
+    fi
 fi
 MARKER="$(marker_path)"
 
@@ -1191,6 +1401,10 @@ SKIP_LAYER=0
 if ((FORCE == 0)) && marker_matches; then
     if [[ "$METHOD" == "flatpak" ]]; then
         flatpak_layer_installed && SKIP_LAYER=1
+    elif [[ "$METHOD" == "roseline" ]]; then
+        if [[ -s "$ROSEMARY_LAYER_MANIFEST" && -s "$ROSEMARY_LAYER_DIR/libvkintox.so" ]]; then
+            SKIP_LAYER=1
+        fi
     else
         # the marker alone is not proof: the package can vanish from the
         # system while the marker file survives, so require the package to
@@ -1212,7 +1426,9 @@ if ((SKIP_LAYER)); then
     printf "  layer: already installed\n"
 fi
 if [[ "$METHOD" == "flatpak" ]]; then
-    printf "  app: %s\n" "$APP_ID"
+    printf "  app: %s (%s)\n" "$APP_ID" "$FLATPAK_ARCH"
+elif [[ "$METHOD" == "roseline" ]]; then
+    printf "  app: native Roseline with x86-64 Rosemary via muvm/FEX\n"
 fi
 printf '  %bpress enter to confirm%b\n' "$DIM" "$NC"
 confirm
@@ -1222,7 +1438,7 @@ ASSET_PATH="$TMP_DIR/$SELECTED_ASSET"
 
 if ((SKIP_LAYER)); then
     ok "layer is already installed from $SELECTED_TAG"
-    write_marker
+    if ((DRY_RUN == 0)); then write_marker; fi
 else
     if [[ "$METHOD" == "system" ]]; then
         section "sudo"
@@ -1238,7 +1454,7 @@ else
         fi
     else
         section "permissions"
-        say "flatpak installs into your user account; no sudo needed"
+        say "installing into your user account; no sudo needed"
         ok "ready"
     fi
 
@@ -1289,6 +1505,14 @@ else
             run_progress "installing vkintox $SELECTED_TAG" "${INSTALL_CMD[@]}"
             ok "installed"
         fi
+    elif [[ "$METHOD" == "roseline" ]]; then
+        if ((DRY_RUN)); then
+            say "dry run: would extract the x86-64 layer into $ROSEMARY_LAYER_DIR"
+        else
+            section "install"
+            install_rosemary_guest
+            ok "installed x86-64 layer for Rosemary"
+        fi
     else
         FLATPAK_CMD=(flatpak install --user --noninteractive -y --reinstall "$ASSET_PATH")
         if ((DRY_RUN)); then
@@ -1300,9 +1524,24 @@ else
         fi
     fi
     if ((DRY_RUN == 0)); then
-        ensure_mako_fg
+        if [[ "$METHOD" == "system" ]]; then ensure_mako_fg; fi
         write_marker
     fi
+fi
+
+if ((DRY_RUN)); then
+    finish "dry run complete"
+    say "nothing was installed"
+    exit 0
+fi
+
+if [[ "$METHOD" == "roseline" ]]; then
+    edit_roseline_env "$ROSELINE_SETTINGS" enable "${ROSEMARY_LAYER_MANIFEST%/*}" ||
+        die "couldn't configure Roseline's Rosemary environment"
+fi
+# native Roseline, whether the layer went in for the guest or system-wide
+if [[ "$METHOD" == "roseline" || ( "$METHOD" == "system" && -f "$ROSELINE_SETTINGS" ) ]]; then
+    set_roblox_graphics "${XDG_DATA_HOME:-$HOME/.local/share}/roseline" manual
 fi
 
 # the layer is a global extension, so a matching marker means we skipped the
@@ -1379,6 +1618,8 @@ else
     finish "vkintox is installed"
     if [[ "$METHOD" == "flatpak" ]]; then
         say "launch it with: flatpak run $APP_ID"
+    elif [[ "$METHOD" == "roseline" ]]; then
+        say "launch Roblox through native Roseline"
     else
         say "enable it with: ENABLE_VKINTOX=1 <game>"
     fi

@@ -23,7 +23,7 @@
 #include "vendor/reshade/effect_module.hh"
 
 typedef void (*InitFn)(bool);
-typedef void (*SetWindowFn)(unsigned long);
+typedef bool (*SetWindowFn)(uint64_t, unsigned long);
 typedef void (*BeginFrameFn)();
 typedef int (*IsKeyFn)(uint32_t);
 // std::string passes as an invisible pointer under the itanium ABI, so a
@@ -53,7 +53,7 @@ int main(int argc, char** argv)
     if (!lib) { printf("dlopen failed: %s\n", dlerror()); return 1; }
 
     InitFn        initInputBlocker = (InitFn) dlsym(lib, "_ZN7VKIntox16initInputBlockerEb");
-    SetWindowFn   setX11Window     = (SetWindowFn) dlsym(lib, "_ZN7VKIntox12setX11WindowEm");
+    SetWindowFn   setX11Window     = (SetWindowFn) dlsym(lib, "_ZN7VKIntox12setX11WindowEmm");
     BeginFrameFn  beginFrame       = (BeginFrameFn) dlsym(lib, "_ZN7VKIntox23beginKeyboardInputFrameEv");
     IsKeyFn       isKeyHeld        = (IsKeyFn) dlsym(lib, "_ZN7VKIntox9isKeyHeldEj");
     IsKeyFn       isKeyPressed     = (IsKeyFn) dlsym(lib, "_ZN7VKIntox12isKeyPressedEj");
@@ -75,7 +75,7 @@ int main(int argc, char** argv)
     const Window win = XCreateSimpleWindow(d, DefaultRootWindow(d), 10, 10, 100, 100, 0, 0, 0);
     XMapWindow(d, win);
     XSync(d, False);
-    setX11Window((unsigned long)win);
+    setX11Window(1, win);
     initInputBlocker(false);
 
     // hold semantics for a key that exists in the keymap: VK_F8 (0x77)

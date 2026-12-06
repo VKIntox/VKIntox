@@ -73,6 +73,22 @@ namespace VKIntox
                 {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
     }
 
+    inline VkRect2D depthUnionAreas(VkRect2D a, VkRect2D b)
+    {
+        if (a.extent.width == 0 || a.extent.height == 0)
+            return b;
+        if (b.extent.width == 0 || b.extent.height == 0)
+            return a;
+
+        const int32_t x0 = std::min(a.offset.x, b.offset.x);
+        const int32_t y0 = std::min(a.offset.y, b.offset.y);
+        const int64_t x1 = std::max(static_cast<int64_t>(a.offset.x) + a.extent.width,
+                                    static_cast<int64_t>(b.offset.x) + b.extent.width);
+        const int64_t y1 = std::max(static_cast<int64_t>(a.offset.y) + a.extent.height,
+                                    static_cast<int64_t>(b.offset.y) + b.extent.height);
+        return {{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
+    }
+
     inline VkRect2D depthEffectiveArea(const DepthState& depth)
     {
         if (depth.activeAreaValid && depth.activeArea.extent.width != 0 && depth.activeArea.extent.height != 0)
