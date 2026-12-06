@@ -6775,7 +6775,6 @@ namespace VKIntox
                     drawState.viewport = pViewports[0];
                     drawState.viewportValid = true;
                 }
-                updateTrackedDepthArea(logicalDevice, commandBuffer);
             }
         }
 
@@ -6808,13 +6807,62 @@ namespace VKIntox
                     drawState.scissor = pScissors[0];
                     drawState.scissorValid = true;
                 }
-                updateTrackedDepthArea(logicalDevice, commandBuffer);
             }
         }
 
         if (logicalDevice)
             logicalDevice->vkd.CmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
     }
+
+    // The WithCount setters (core 1.3 and EXT) replace the whole viewport state.
+    // Missing them leaves the depth area tracking whatever an earlier pass set,
+    // and the depth buffer gets stretched by the wrong factor.
+    static LogicalDevice* trackDynamicState(VkCommandBuffer commandBuffer, const VkViewport* viewport,
+                                            const VkRect2D* scissor)
+    {
+        scoped_lock l(globalLock);
+        auto devIt = deviceMap.find(GetKey(commandBuffer));
+        if (devIt == deviceMap.end())
+            return nullptr;
+        LogicalDevice* logicalDevice = devIt->second.get();
+        if (VKIntox::depthCaptureActive() && (viewport || scissor))
+        {
+            auto& drawState = logicalDevice->commandBufferDrawStates[commandBuffer];
+            if (viewport)
+            {
+                drawState.viewport = *viewport;
+                drawState.viewportValid = true;
+            }
+            if (scissor)
+            {
+                drawState.scissor = *scissor;
+                drawState.scissorValid = true;
+            }
+        }
+        return logicalDevice;
+    }
+
+#define VKINTOX_WITH_COUNT_HOOK(name, type, viewportArg, scissorArg, primary, fallback) \
+    VKAPI_ATTR void VKAPI_CALL VKIntox_##name(VkCommandBuffer commandBuffer, uint32_t count, const type* values) \
+    { \
+        const type* first = count > 0 ? values : nullptr; \
+        if (LogicalDevice* device = trackDynamicState(commandBuffer, viewportArg, scissorArg)) \
+        { \
+            const auto next = device->vkd.primary ? device->vkd.primary : device->vkd.fallback; \
+            if (next) \
+                next(commandBuffer, count, values); \
+        } \
+    }
+
+    VKINTOX_WITH_COUNT_HOOK(CmdSetViewportWithCount, VkViewport, first, nullptr,
+                            CmdSetViewportWithCount, CmdSetViewportWithCountEXT)
+    VKINTOX_WITH_COUNT_HOOK(CmdSetViewportWithCountEXT, VkViewport, first, nullptr,
+                            CmdSetViewportWithCountEXT, CmdSetViewportWithCount)
+    VKINTOX_WITH_COUNT_HOOK(CmdSetScissorWithCount, VkRect2D, nullptr, first,
+                            CmdSetScissorWithCount, CmdSetScissorWithCountEXT)
+    VKINTOX_WITH_COUNT_HOOK(CmdSetScissorWithCountEXT, VkRect2D, nullptr, first,
+                            CmdSetScissorWithCountEXT, CmdSetScissorWithCount)
+#undef VKINTOX_WITH_COUNT_HOOK
 
     VKAPI_ATTR VkResult VKAPI_CALL VKIntox_BeginCommandBuffer(VkCommandBuffer commandBuffer,
                                                               const VkCommandBufferBeginInfo* pBeginInfo)
@@ -7242,10 +7290,27 @@ extern "C"
     GETPROCADDR(CmdDrawIndexedIndirectCountKHR); \
     GETPROCADDR(CmdSetViewport); \
     GETPROCADDR(CmdSetScissor); \
+    GETPROCADDR(CmdSetViewportWithCount); \
+    GETPROCADDR(CmdSetViewportWithCountEXT); \
+    GETPROCADDR(CmdSetScissorWithCount); \
+    GETPROCADDR(CmdSetScissorWithCountEXT); \
 
     VK_SHADE_EXPORT PFN_vkVoidFunction VKAPI_CALL VKIntox_GetDeviceProcAddr(VkDevice device, const char* pName)
     {
         VKIntox::initConfigs();
+
+        // never advertise a WithCount setter the device does not have: engines
+        // probe these pointers to decide which path to take
+        if (device != VK_NULL_HANDLE
+            && (!std::strncmp(pName, "vkCmdSetViewportWithCount", 25)
+                || !std::strncmp(pName, "vkCmdSetScissorWithCount", 24)))
+        {
+            VKIntox::scoped_lock l(VKIntox::globalLock);
+            auto it = VKIntox::deviceMap.find(VKIntox::GetKey(device));
+            if (it != VKIntox::deviceMap.end() && it->second && it->second->vkd.GetDeviceProcAddr
+                && !it->second->vkd.GetDeviceProcAddr(device, pName))
+                return nullptr;
+        }
 
         INTERCEPT_CALLS
 

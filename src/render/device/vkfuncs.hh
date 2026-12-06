@@ -58,6 +58,10 @@
     FORVKFUNC(CmdPushConstants) \
     FORVKFUNC(CmdSetScissor) \
     FORVKFUNC(CmdSetViewport) \
+    FORVKFUNC(CmdSetViewportWithCount) \
+    FORVKFUNC(CmdSetViewportWithCountEXT) \
+    FORVKFUNC(CmdSetScissorWithCount) \
+    FORVKFUNC(CmdSetScissorWithCountEXT) \
     FORVKFUNC(CreateBuffer) \
     FORVKFUNC(CreateCommandPool) \
     FORVKFUNC(CreateDescriptorPool) \

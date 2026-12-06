@@ -110,7 +110,6 @@ namespace VKIntox
                                 DepthSnapshotTarget snapshotTarget,
                                 VkImageLayout depthFinalLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                                 VkRect2D renderArea = {});
-    void updateTrackedDepthArea(LogicalDevice* logicalDevice, VkCommandBuffer commandBuffer);
     void countTrackedDepthDraw(LogicalDevice* logicalDevice, VkCommandBuffer commandBuffer, uint32_t drawCount = 1,
                                uint32_t vertices = 0, bool indexed = false);
     void accumulateExecutedCommandBufferDraws(LogicalDevice* logicalDevice,
