@@ -1152,7 +1152,7 @@ run_uninstall() {
             warn "couldn't update Roseline's settings.toml"
     fi
     local flatpak_roseline="$HOME/.var/app/net.buwryy.Roseline/config/roseline/settings.toml"
-    if [[ -f "$flatpak_roseline" ]]; then
+    if [[ "$METHOD" == "flatpak" && "$APP_ID" == "net.buwryy.Roseline" && -f "$flatpak_roseline" ]]; then
         edit_roseline_env "$flatpak_roseline" disable ||
             warn "couldn't update Roseline's settings.toml"
     fi
