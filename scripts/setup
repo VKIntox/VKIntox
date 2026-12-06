@@ -816,9 +816,11 @@ if manifest_dir:
     if paths:
         runner.append(key + ":".join(paths))
 
+runner = [entry for entry in runner if entry != "ENABLE_VKINTOX" and not entry.startswith("ENABLE_VKINTOX=")]
+runner = [entry for entry in runner if entry != "VKINTOX_ROSELINE" and not entry.startswith("VKINTOX_ROSELINE=")]
 if action == "enable":
-    runner = [entry for entry in runner if entry != "ENABLE_VKINTOX" and not entry.startswith("ENABLE_VKINTOX=")]
     runner.append("ENABLE_VKINTOX=1")
+    runner.append("VKINTOX_ROSELINE=1")
 
 if runner == original_runner:
     raise SystemExit(0)
@@ -1144,6 +1146,15 @@ run_uninstall() {
         rm -f -- "$MARKER"
     else
         uninstall_system
+    fi
+    if [[ "$METHOD" == "system" && -f "$ROSELINE_SETTINGS" ]]; then
+        edit_roseline_env "$ROSELINE_SETTINGS" disable ||
+            warn "couldn't update Roseline's settings.toml"
+    fi
+    local flatpak_roseline="$HOME/.var/app/net.buwryy.Roseline/config/roseline/settings.toml"
+    if [[ -f "$flatpak_roseline" ]]; then
+        edit_roseline_env "$flatpak_roseline" disable ||
+            warn "couldn't update Roseline's settings.toml"
     fi
     local data
     while read -r data; do
@@ -1538,6 +1549,9 @@ fi
 if [[ "$METHOD" == "roseline" ]]; then
     edit_roseline_env "$ROSELINE_SETTINGS" enable "${ROSEMARY_LAYER_MANIFEST%/*}" ||
         die "couldn't configure Roseline's Rosemary environment"
+elif [[ "$METHOD" == "system" && -f "$ROSELINE_SETTINGS" ]]; then
+    edit_roseline_env "$ROSELINE_SETTINGS" enable ||
+        warn "couldn't configure Roseline's Rosemary environment"
 fi
 # native Roseline, whether the layer went in for the guest or system-wide
 if [[ "$METHOD" == "roseline" || ( "$METHOD" == "system" && -f "$ROSELINE_SETTINGS" ) ]]; then

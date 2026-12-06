@@ -52,15 +52,17 @@ namespace VKIntox
         std::atomic<EventFilter> g_gameFilter{nullptr};
         std::atomic<void*> g_gameUserdata{nullptr};
 
-        // Ownership is decided at the press and kept until the release, so the
-        // game never sees half of a click or is left holding a key. SDL
-        // serializes filter calls, which is what guards these.
+        // ownership is decided at the press and kept until the release, so the
+        // game never sees half of a click or is left holding a key. SDL may
+        // call the filter from any thread, so the sets are locked.
+        std::mutex g_stateMutex;
         std::unordered_set<uint32_t> g_keysWithheld;
         std::unordered_set<uint32_t> g_buttonsWithheld;
         std::unordered_set<uint32_t> g_buttonsInGame;
 
         bool gameShouldSee(const void* event)
         {
+            std::lock_guard<std::mutex> lock(g_stateMutex);
             const auto* header = static_cast<const SdlEventHeader*>(event);
             const auto blockNow = g_blockNow.load(std::memory_order_acquire);
             const auto blocking = [&] { return blockNow && blockNow(); };

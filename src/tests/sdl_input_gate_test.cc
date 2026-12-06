@@ -60,6 +60,7 @@ int main(int argc, char** argv)
         return 77;
     }
     setenv("SDL_VIDEO_DRIVER", "x11", 1);
+    setenv("VKINTOX_ROSELINE", "1", 1);
     void* sdl = dlopen("libSDL3.so.0", RTLD_NOW);
     Display* probe = XOpenDisplay(nullptr);
     if (!sdl || !probe)
@@ -106,7 +107,7 @@ int main(int argc, char** argv)
     struct { float x, y, w, h; } rect{0, 0, 150, 150};
     setRects(&rect, 1);
     setBlocked(true);
-    interactive(true);
+    interactive(false);
     XSetInputFocus(probe, xid, RevertToParent, CurrentTime);
 
     const auto moveTo = [&](int x, int y) {
@@ -141,7 +142,15 @@ int main(int argc, char** argv)
     expect(c.buttonDown == 0 && c.buttonUp == 0, "clicks are withheld");
     expect(c.wheel == 0, "wheel is withheld");
 
+    printf("pointer outside with the shell open\n");
+    interactive(true);
+    moveTo(300, 200);
+    c = tap();
+    expect(c.keyDown == 0, "keys stay with the shell");
+    expect(c.buttonDown == 1 && c.buttonUp == 1, "clicks still reach the game");
+
     printf("key held in the game while the pointer moves onto the overlay\n");
+    interactive(false);
     moveTo(300, 200);
     key(true);
     drain();

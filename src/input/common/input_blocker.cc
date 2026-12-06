@@ -6,6 +6,8 @@
 #include "util/logger.hh"
 
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -83,17 +85,28 @@ namespace VKIntox
     // system level is then not only redundant but disruptive
     static std::atomic<bool> sdlGated{false};
 
-    // SDL games get the pointer-aware rule: input belongs to the overlay only
-    // while the pointer is over one of its hitboxes
+    // the SDL queue gate is a Roseline workaround, not a general SDL3 rule;
+    // setup marks the runner environment
+    static bool sdlGateAllowed()
+    {
+        const char* marker = std::getenv("VKINTOX_ROSELINE");
+        return marker && *marker && std::strcmp(marker, "0") != 0;
+    }
+
+    // keys belong to the interactive shell; the pointer only narrows the mouse
     static bool sdlInputOwnedByOverlay()
     {
         return blockingEnabled.load(std::memory_order_acquire)
-            && interactive.load(std::memory_order_acquire)
-            && pointerOverOverlay();
+            && (pointerOverOverlay() || overlayOwnsKeyboard());
     }
 
     static void updateSdlGate()
     {
+        if (!sdlGateAllowed())
+        {
+            sdlGated.store(false, std::memory_order_release);
+            return;
+        }
         if (blockingEnabled.load(std::memory_order_acquire) && blocked.load(std::memory_order_acquire))
             sdlGated.store(sdlEventGateInstall(&sdlInputOwnedByOverlay), std::memory_order_release);
     }
