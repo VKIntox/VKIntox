@@ -102,6 +102,27 @@ namespace VKIntox
         // release that only a global flush should run.
         void push(DestroyPhase phase, std::function<void()> release, LogicalDevice* owner = nullptr);
 
+        // A push handle bound to one device. Device-owned releases must carry
+        // their owner: flush(device) only runs releases stamped with it, so an
+        // unstamped one is never run until process exit. Effects pushed without
+        // an owner leaked every retired generation's VRAM on each effect
+        // settings change until allocations failed and the game crashed.
+        class OwnerScope
+        {
+        public:
+            OwnerScope(DeferredDestroyQueue& queue, LogicalDevice* owner) : queue(queue), owner(owner) {}
+            void push(DestroyPhase phase, std::function<void()> release)
+            {
+                queue.push(phase, std::move(release), owner);
+            }
+            size_t pending() const { return queue.pending(owner); }
+
+        private:
+            DeferredDestroyQueue& queue;
+            LogicalDevice* owner;
+        };
+        OwnerScope forOwner(LogicalDevice* owner) { return OwnerScope(*this, owner); }
+
         // Runs every pending release when owner is null. With an owner, runs
         // only that device's releases, highest phase first, and within a phase
         // in reverse registration order so a dependent object goes before the

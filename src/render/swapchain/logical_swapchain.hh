@@ -201,6 +201,8 @@ namespace VKIntox
         bool fgCapable = false;
         // a recreation can switch it to FIFO (the app's mode list allows it)
         bool fgFifoReachable = true;
+        // the app ignored the FIFO recreation request: FG runs on CPU pacing
+        bool fgFifoGaveUp = false;
 
         bool destroy();
         void reloadEffects(Config* config);

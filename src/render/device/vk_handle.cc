@@ -263,7 +263,38 @@ namespace VKIntox
             if (result == VK_SUCCESS)
             {
                 logicalDevice->vkd.DestroyFence(logicalDevice->device, fence, nullptr);
-                return true;
+                // FG copies and the overlay replay onto generated frames run on
+                // the FG work queue, so the overlay's handles can still be in use
+                // there. Callers flush the deferred queue after this returns true,
+                // so that queue has to be idle too. On timeout, report busy: the
+                // caller then keeps the releases queued instead of running them.
+                if (logicalDevice->fgWorkQueue == VK_NULL_HANDLE
+                    || logicalDevice->fgWorkQueue == logicalDevice->queue)
+                    return true;
+                VkFence fgFence = VK_NULL_HANDLE;
+                if (logicalDevice->vkd.CreateFence(logicalDevice->device, &fenceInfo, nullptr, &fgFence) != VK_SUCCESS
+                    || fgFence == VK_NULL_HANDLE)
+                    return false;
+                VkResult fgResult;
+                {
+                    std::lock_guard<std::mutex> lock(logicalDevice->fgWorkQueueMutex);
+                    fgResult = logicalDevice->vkd.QueueSubmit(logicalDevice->fgWorkQueue, 0, nullptr, fgFence);
+                }
+                if (fgResult == VK_SUCCESS)
+                    fgResult = logicalDevice->vkd.WaitForFences(logicalDevice->device, 1, &fgFence, VK_TRUE,
+                                                                static_cast<uint64_t>(timeoutMs) * 1000000ull);
+                if (fgResult == VK_SUCCESS)
+                {
+                    logicalDevice->vkd.DestroyFence(logicalDevice->device, fgFence, nullptr);
+                    return true;
+                }
+                VkDevice fgDevice = logicalDevice->device;
+                auto fgVkd = logicalDevice->vkd;
+                DeferredDestroyQueue::instance().push(DestroyPhase::Resource,
+                                                      [fgVkd, fgDevice, fgFence] { fgVkd.DestroyFence(fgDevice, fgFence, nullptr); },
+                                                      logicalDevice);
+                Logger::warn(std::string("bounded FG work queue idle timed out: ") + (reason ? reason : "unspecified"));
+                return false;
             }
         }
 

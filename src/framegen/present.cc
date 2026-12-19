@@ -355,8 +355,40 @@ namespace VKIntox::FrameGen
                                                      caps.maxImageCount == 0 ? 999u : caps.maxImageCount});
         }
 
-        // The app's own present mode is kept: FG no longer forces vsync, so
-        // output is not capped at the display refresh.
+        // Generated frames are only ever seen when the presentation engine
+        // shows every queued image: under MAILBOX the real frame replaces the
+        // generated one in the queue, under IMMEDIATE they tear into one
+        // scanout. Both count as presented, so the fps counter rose while the
+        // screen showed nothing new. FIFO is always supported. Only the
+        // present mode changes here, never the image count, so this is safe
+        // for engines that rebuild per-image state on a count change.
+        if (profile.enabled && profile.multiplier >= 2 && profile.forceVsync
+            && !presentModeQueuesEveryFrame(info.presentMode))
+        {
+            // with VK_EXT_swapchain_maintenance1 the app lists the modes it
+            // may switch between; FIFO must be one of them to be valid here
+            bool fifoAllowed = true;
+            for (auto* next = static_cast<const VkBaseInStructure*>(info.pNext); next; next = next->pNext)
+            {
+                if (next->sType != VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT)
+                    continue;
+                const auto* modes = reinterpret_cast<const VkSwapchainPresentModesCreateInfoEXT*>(next);
+                fifoAllowed = false;
+                for (uint32_t i = 0; i < modes->presentModeCount; ++i)
+                    fifoAllowed |= modes->pPresentModes[i] == VK_PRESENT_MODE_FIFO_KHR;
+            }
+            if (fifoAllowed)
+            {
+                Logger::info("FG: present mode " + std::to_string(info.presentMode)
+                             + " -> FIFO so generated frames reach the display");
+                info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+            }
+            else
+            {
+                Logger::warn("FG: the app's present mode list excludes FIFO; generated frames "
+                             "fall back to CPU pacing and may be dropped by the compositor");
+            }
+        }
         return true;
     }
 
@@ -1310,7 +1342,14 @@ namespace VKIntox::FrameGen
         realItem.imageIndex = index;
         realItem.wait = pass.presentSemaphore;
         realItem.readyValue = appSignal;
-        bool paced = m_presenterQueue != VK_NULL_HANDLE && m_presenter.joinable();
+        // Under FIFO the presentation engine shows every queued image once,
+        // in order, one per refresh: presenting the batch back to back is the
+        // pacing, and vkQueuePresentKHR/acquire blocking is the backpressure
+        // that keeps latency bounded. The CPU-timed presenter on top of FIFO
+        // only added jitter (timer vs. vblank) and let the game run several
+        // batches ahead of the display. It stays for non-FIFO swapchains,
+        // where back-to-back presents would be collapsed by the compositor.
+        bool paced = !m_fifo && m_presenterQueue != VK_NULL_HANDLE && m_presenter.joinable();
         std::string chainText;
         for (auto* next = static_cast<const VkBaseInStructure*>(originalPresentInfo->pNext); next; next = next->pNext)
         {
@@ -1358,7 +1397,8 @@ namespace VKIntox::FrameGen
             m_loggedPresentMode = true;
             Logger::info(std::string("FG: ") + (paced
                 ? "paced presentation on the layer's present queue"
-                : "immediate presentation (no spare present queue)")
+                : m_fifo ? "in-order presentation paced by FIFO"
+                         : "immediate presentation (no spare present queue)")
                 + (chainText.empty() ? "" : "; app present chain sTypes:" + chainText));
         }
         std::vector<PacedPresent> pacedItems;

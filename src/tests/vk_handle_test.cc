@@ -4,6 +4,7 @@
 
 #include "render/device/vk_handle.hh"
 
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -209,6 +210,33 @@ namespace
         queue.flush();
         expect(count == 2, "a second flush does not re-run anything");
     }
+
+    // Effects release through forOwner(device), and every runtime flush is
+    // per device. Releases that were pushed without their owner never ran on
+    // a device flush, so each effect reload leaked a generation of VRAM until
+    // allocations failed and the game crashed.
+    void test_owner_scope_is_flushed_by_its_device()
+    {
+        reset();
+        auto& queue = DeferredDestroyQueue::instance();
+        auto* deviceA = reinterpret_cast<VKIntox::LogicalDevice*>(uintptr_t{0x1000});
+        auto* deviceB = reinterpret_cast<VKIntox::LogicalDevice*>(uintptr_t{0x2000});
+        int ranA = 0, ranB = 0;
+
+        auto scopeA = queue.forOwner(deviceA);
+        scopeA.push(DestroyPhase::Memory, [&] { ranA++; });
+        scopeA.push(DestroyPhase::Resource, [&] { ranA++; });
+        queue.forOwner(deviceB).push(DestroyPhase::Resource, [&] { ranB++; });
+        expect(scopeA.pending() == 2, "owner scope counts its own releases");
+
+        queue.flush(deviceA);
+        expect(ranA == 2, "device flush runs releases pushed through its owner scope");
+        expect(ranB == 0, "device flush leaves another device's releases");
+        expect(queue.pending(deviceA) == 0, "device has nothing left pending");
+
+        queue.discard(deviceB);
+        expect(queue.pending() == 0, "queue empty after discarding the other device");
+    }
 } // namespace
 
 int main()
@@ -221,6 +249,7 @@ int main()
     test_discard_drops_without_running();
     test_empty_callable_is_ignored();
     test_pending_drains_exactly_once();
+    test_owner_scope_is_flushed_by_its_device();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
