@@ -1721,7 +1721,16 @@ namespace VKIntox
         // Free old command buffers and allocate/write new ones
         DepthState depth = getDepthState(logicalDevice);
         if (!reallocateCommandBuffers(logicalDevice, logicalSwapchain, depth, 2000))
-            Logger::err("reloadEffectsForSwapchain: command buffers were not rebuilt");
+        {
+            // The old effect buffers still reference the effects cleared and
+            // flushed above; submitting them is a use-after-free (device lost
+            // or a driver crash). The no-effect buffers only copy between
+            // swapchain-owned images, so present those, and let the deferred
+            // depth rebuild retry the reallocation on later presents.
+            logicalSwapchain->depthReallocPending = true;
+            Logger::err("reloadEffectsForSwapchain: command buffers were not rebuilt; "
+                        "presenting without effects until the rebuild succeeds");
+        }
         else
             Logger::info("effects reloaded successfully");
     }
@@ -1912,8 +1921,14 @@ namespace VKIntox
             DepthState depth = getDepthState(logicalDevice);
             if (!reallocateCommandBuffers(logicalDevice, swap, depth, 2000))
             {
-                Logger::warn("uniform swap: command buffers busy; retry on next present");
-                return;
+                // the replaced effects are already gone from the chain, so the
+                // old effect buffers must not be submitted again, and a retry
+                // of this swap would find nothing left to replace and never
+                // rebuild them. Hand the rebuild to the deferred depth path,
+                // which presents the no-effect buffers until it succeeds.
+                swap->depthReallocPending = true;
+                Logger::warn("uniform swap: command buffers busy; rebuilding on a later present");
+                continue;
             }
             Logger::info("uniform swap " + std::string(toLive ? "-> live" : "-> baked") + ": " + rebuiltNames);
         }
@@ -4885,9 +4900,26 @@ namespace VKIntox
                 // is no different from a resize). If the app ignores that,
                 // FG runs anyway on CPU pacing rather than staying off.
                 const bool swapchainFifo = FrameGen::presentModeQueuesEveryFrame(logicalSwapchain->presentMode);
-                // vsync is no longer forced, so FG never waits for a recreation
-                (void)swapchainFifo;
-                const bool waitingForFifo = false;
+                // Translation-layer hosts never see the SUBOPTIMAL (it is
+                // hidden from them), so asking would only keep FG off.
+                if (profile.enabled && !swapchainFifo && !logicalSwapchain->fgFifoGaveUp
+                    && (!logicalSwapchain->fgFifoReachable || isTranslationLayerHost()))
+                {
+                    logicalSwapchain->fgFifoGaveUp = true;
+                    Logger::warn("FG: this swapchain cannot be switched to FIFO; generating with CPU pacing");
+                }
+                // give the app a bounded number of presents to act on the
+                // request, then run on CPU pacing rather than staying off
+                if (profile.enabled && !swapchainFifo && !logicalSwapchain->fgFifoGaveUp
+                    && logicalSwapchain->fgRecreateRequested
+                    && logicalSwapchain->fgPresentCount - logicalSwapchain->fgRecreateRequestedAt > 120)
+                {
+                    logicalSwapchain->fgFifoGaveUp = true;
+                    logicalSwapchain->fgRecreateRequested = false;
+                    Logger::warn("FG: the app did not recreate its swapchain for FIFO; generating with CPU pacing");
+                }
+                const bool waitingForFifo = profile.enabled && createEnabled && !swapchainFifo
+                    && !logicalSwapchain->fgFifoGaveUp;
 
                 if (!profile.enabled)
                 {
@@ -4919,6 +4951,8 @@ namespace VKIntox
                 {
                     if (logicalSwapchain->fg)
                         retireEngine();
+                    if (!logicalSwapchain->fgRecreateRequested)
+                        Logger::info("FG: asking the app to recreate its swapchain with FIFO");
                     requestRecreate();
                 }
                 else if (logicalSwapchain->fg
@@ -5016,9 +5050,11 @@ namespace VKIntox
                 if (logicalSwapchain->fg && profile.enabled
                     && !logicalSwapchain->fgStale && !logicalSwapchain->fgRecreateRequested)
                 {
-                    // The app's present mode is kept; generated frames are
-                    // paced by the FG presenter, so no forced FIFO and no
-                    // repeated swapchain recreation request.
+                    // FIFO swapchains are paced by vsync; keep an app's
+                    // per-present mode switch (swapchain_maintenance1) from
+                    // leaving it, or the generated frames are dropped again.
+                    if (swapchainFifo)
+                        FrameGen::forceFifoInPresentChain(pPresentInfo);
                     const VkResult fgResult = logicalSwapchain->fg->present(
                         logicalDevice, logicalSwapchain.get(),
                         pPresentInfo->pImageIndices[0],

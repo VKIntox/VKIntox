@@ -460,7 +460,7 @@ namespace VKIntox
         // torn down during device teardown would call into a destroyed VkDevice.
         // Handing the handles over means the flush at device destroy decides when
         // they actually go, and the handle is still valid when it does.
-        auto& queue   = DeferredDestroyQueue::instance();
+        auto  queue  = DeferredDestroyQueue::instance().forOwner(logicalDevice);
         auto  device = logicalDevice->device;
         auto& vkd    = logicalDevice->vkd;
 
@@ -1924,7 +1924,7 @@ namespace VKIntox
 
         if (deferred)
         {
-            auto& queue = DeferredDestroyQueue::instance();
+            auto queue = DeferredDestroyQueue::instance().forOwner(logicalDevice);
             for (auto& r : blurResources)
             {
                 for (int s = 0; s < 2; ++s)

@@ -290,7 +290,7 @@ namespace VKIntox
         if (!logicalDevice)
             return;
 
-        auto& queue = DeferredDestroyQueue::instance();
+        auto queue = DeferredDestroyQueue::instance().forOwner(logicalDevice);
         for (VkFramebuffer framebuffer : framebuffers)
         {
             if (framebuffer != VK_NULL_HANDLE)
@@ -471,7 +471,7 @@ namespace VKIntox
         if (!logicalDevice)
             return;
 
-        auto& queue = DeferredDestroyQueue::instance();
+        auto queue = DeferredDestroyQueue::instance().forOwner(logicalDevice);
         for (VkFramebuffer framebuffer : framebuffers)
         {
             if (framebuffer != VK_NULL_HANDLE)

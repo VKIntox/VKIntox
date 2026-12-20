@@ -1244,6 +1244,7 @@ namespace VKIntox
                 logicalSwapchain->depthResolveTransformedPerImage.clear();
                 logicalSwapchain->depthResolveTransformedPerImage.resize(logicalSwapchain->imageCount);
                 logicalSwapchain->depthResolveTransformedPerImage.shrink_to_fit();
+                bool transformTargetsReady = true;
                 for (uint32_t i = 0; i < logicalSwapchain->imageCount; ++i)
                 {
                     VkDeviceMemory imageMemory = VK_NULL_HANDLE;
@@ -1257,38 +1258,65 @@ namespace VKIntox
                     if (images.empty() || imageMemory == VK_NULL_HANDLE)
                     {
                         Logger::err("initializeDepthResolveLayout: failed to create transform target " + std::to_string(i));
+                        transformTargetsReady = false;
                         break;
                     }
                     logicalSwapchain->depthResolveTransformedPerImage[i].image  = images[0];
                     logicalSwapchain->depthResolveTransformedPerImage[i].memory = imageMemory;
                 }
 
-                std::vector<VkImage> rawImages(logicalSwapchain->depthResolveTransformedPerImage.size());
-                for (size_t idx = 0; idx < rawImages.size(); idx++)
-                    rawImages[idx] = logicalSwapchain->depthResolveTransformedPerImage[idx].image;
-                auto views = createImageViews(logicalDevice,
-                                              VK_FORMAT_R32_SFLOAT,
-                                              rawImages,
-                                              VK_IMAGE_VIEW_TYPE_2D,
-                                              VK_IMAGE_ASPECT_COLOR_BIT);
-                for (size_t idx = 0; idx < views.size() && idx < logicalSwapchain->depthResolveTransformedPerImage.size(); idx++)
-                    logicalSwapchain->depthResolveTransformedPerImage[idx].imageView = views[idx];
-
-                if (logicalSwapchain->depthResolveTransformRenderPass != VK_NULL_HANDLE)
+                if (!transformTargetsReady)
                 {
-                    logicalSwapchain->depthResolveTransformFramebuffers = createFramebuffers(
-                        logicalDevice, logicalSwapchain->depthResolveTransformRenderPass, resolveExtent2D,
-                        {sourceViews, collectDepthResolveImageViews(logicalSwapchain),
-                         collectDepthResolveTransformedViews(logicalSwapchain)});
-                }
-
-                if (logicalSwapchain->depthResolveTransformRenderPass == VK_NULL_HANDLE
-                    || logicalSwapchain->depthResolveTransformFramebuffers.size() != logicalSwapchain->imageCount)
-                {
-                    // no fused pass on this device: fall back to the plain
-                    // resolve so effects still get raw depth.
-                    Logger::err("initializeDepthResolveLayout: msaa transform pass unavailable; falling back to plain resolve");
+                    // Out of device memory (typically). The remaining slots
+                    // are VK_NULL_HANDLE, and creating views or framebuffers
+                    // over them crashed the driver. Free what was made and use
+                    // the plain resolve below, which needs no extra targets.
+                    for (auto& perImg : logicalSwapchain->depthResolveTransformedPerImage)
+                    {
+                        if (perImg.image != VK_NULL_HANDLE)
+                            logicalDevice->vkd.DestroyImage(logicalDevice->device, perImg.image, nullptr);
+                        if (perImg.memory != VK_NULL_HANDLE)
+                            logicalDevice->vkd.FreeMemory(logicalDevice->device, perImg.memory, nullptr);
+                    }
+                    logicalSwapchain->depthResolveTransformedPerImage.clear();
+                    if (logicalSwapchain->depthResolveTransformRenderPass != VK_NULL_HANDLE)
+                    {
+                        logicalDevice->vkd.DestroyRenderPass(logicalDevice->device,
+                                                             logicalSwapchain->depthResolveTransformRenderPass, nullptr);
+                        logicalSwapchain->depthResolveTransformRenderPass = VK_NULL_HANDLE;
+                    }
+                    Logger::err("initializeDepthResolveLayout: msaa transform targets unavailable; falling back to plain resolve");
                     logicalSwapchain->depthResolveMsaaTransform = false;
+                }
+                else
+                {
+                    std::vector<VkImage> rawImages(logicalSwapchain->depthResolveTransformedPerImage.size());
+                    for (size_t idx = 0; idx < rawImages.size(); idx++)
+                        rawImages[idx] = logicalSwapchain->depthResolveTransformedPerImage[idx].image;
+                    auto views = createImageViews(logicalDevice,
+                                                  VK_FORMAT_R32_SFLOAT,
+                                                  rawImages,
+                                                  VK_IMAGE_VIEW_TYPE_2D,
+                                                  VK_IMAGE_ASPECT_COLOR_BIT);
+                    for (size_t idx = 0; idx < views.size() && idx < logicalSwapchain->depthResolveTransformedPerImage.size(); idx++)
+                        logicalSwapchain->depthResolveTransformedPerImage[idx].imageView = views[idx];
+
+                    if (logicalSwapchain->depthResolveTransformRenderPass != VK_NULL_HANDLE)
+                    {
+                        logicalSwapchain->depthResolveTransformFramebuffers = createFramebuffers(
+                            logicalDevice, logicalSwapchain->depthResolveTransformRenderPass, resolveExtent2D,
+                            {sourceViews, collectDepthResolveImageViews(logicalSwapchain),
+                             collectDepthResolveTransformedViews(logicalSwapchain)});
+                    }
+
+                    if (logicalSwapchain->depthResolveTransformRenderPass == VK_NULL_HANDLE
+                        || logicalSwapchain->depthResolveTransformFramebuffers.size() != logicalSwapchain->imageCount)
+                    {
+                        // no fused pass on this device: fall back to the plain
+                        // resolve so effects still get raw depth.
+                        Logger::err("initializeDepthResolveLayout: msaa transform pass unavailable; falling back to plain resolve");
+                        logicalSwapchain->depthResolveMsaaTransform = false;
+                    }
                 }
             }
 

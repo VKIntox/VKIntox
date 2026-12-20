@@ -2325,7 +2325,7 @@ namespace VKIntox
 
         Logger::info("[DESTROY-TRACE] ~ReshadeEffect start: " + effectName + " passRuntimes=" + std::to_string(passRuntimes.size()));
 
-        auto& queue = DeferredDestroyQueue::instance();
+        auto queue = DeferredDestroyQueue::instance().forOwner(logicalDevice);
         auto  device = logicalDevice->device;
         auto& vkd    = logicalDevice->vkd;
 
